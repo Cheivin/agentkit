@@ -55,6 +55,11 @@ func ReadTool(ops *Operations) *agent.AgentTool {
 			text := string(data)
 			lines := strings.Split(text, "\n")
 
+			// offset 超出文件行数：直接告知行数，避免切片越界
+			if offset > len(lines) {
+				return ToolError(fmt.Sprintf("read: offset %d exceeds the file's %d lines", offset, len(lines))), nil
+			}
+
 			// Select the requested window; `first` is the real file line
 			// number of the first selected line.
 			first := 1

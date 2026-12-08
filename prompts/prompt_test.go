@@ -151,3 +151,15 @@ func TestBuildSystemPromptCodingToggles(t *testing.T) {
 		t.Fatalf("CodeDiscipline=true should include code discipline section: %q", p2)
 	}
 }
+
+// TestLoadPromptTemplatesBareFrontmatter 内容恰为 --- 时不得越界
+func TestLoadPromptTemplatesBareFrontmatter(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "demo.md"), []byte("---"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got := LoadPromptTemplates(dir)
+	if len(got) != 1 || got[0].Content != "---" {
+		t.Fatalf("templates = %+v", got)
+	}
+}

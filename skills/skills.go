@@ -99,7 +99,8 @@ func parseSkill(path string, data []byte) (Skill, bool) {
 		Content:  string(data),
 	}
 	text := string(data)
-	if strings.HasPrefix(text, "---") {
+	// 短于分隔符时无 frontmatter，避免 text[4:] 越界
+	if len(text) > 3 && strings.HasPrefix(text, "---") {
 		end := strings.Index(text[4:], "---")
 		if end >= 0 {
 			fm := text[4 : 4+end]

@@ -135,3 +135,17 @@ func TestLoadSessionEmptyTrailingNewline(t *testing.T) {
 		t.Fatalf("entries = %d", len(loaded.Entries))
 	}
 }
+
+// TestSessionDisplayName 外部工具落盘的非约定文件名不得让列表越界
+func TestSessionDisplayName(t *testing.T) {
+	for path, want := range map[string]string{
+		"/x/a_b.jsonl":                        "a",
+		"/x/2026-08-27T10:00:00_abc.jsonl":    "2026-08-27 10:00:00",
+		"/x/2026-08-27T10:00:00.123_ab.jsonl": "2026-08-27 10:00:00",
+		"/x/nounderscore.jsonl":               "nounderscore",
+	} {
+		if got := sessionDisplayName(path); got != want {
+			t.Fatalf("sessionDisplayName(%q) = %q, want %q", path, got, want)
+		}
+	}
+}

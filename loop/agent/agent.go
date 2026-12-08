@@ -33,6 +33,11 @@ type AgentOptions struct {
 	AfterToolCall   func(ctx AfterToolCallContext) (*AfterToolCallResult, error)
 	PrepareNextTurn func(ctx *TurnContext) (*TurnUpdate, error)
 
+	// BeforeRequest 在每次采样请求前调用，turn 为本次运行内的请求序号（从 0 起）。
+	// 返回的消息只进本次请求的上下文，不写回对话记录、不 emit、不持久化。
+	// 追加在末尾不破坏前缀缓存，宿主用它注入 system-reminder 类提醒。
+	BeforeRequest func(ctx *AgentContext, turn int) []*ai.Message
+
 	SteeringMode QueueMode // 转向队列模式
 	FollowUpMode QueueMode // 跟进队列模式
 
@@ -315,6 +320,7 @@ func (a *Agent) loopConfig() *loopConfig {
 		beforeToolCall:      a.opts.BeforeToolCall,
 		afterToolCall:       a.opts.AfterToolCall,
 		prepareNextTurn:     a.opts.PrepareNextTurn,
+		beforeRequest:       a.opts.BeforeRequest,
 		getAPIKey:           a.opts.GetAPIKey,
 		logger:              logging.OrDiscard(a.opts.Logger),
 		streamLogger:        a.opts.Logger,

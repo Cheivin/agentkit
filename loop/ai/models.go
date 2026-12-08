@@ -74,27 +74,13 @@ type StreamOptions struct {
 // failures are encoded as error events in the returned stream.
 type APIStreamFunc func(model *Model, ctx *Context, opts *StreamOptions) *EventStream
 
-var (
-	apiStreamsMu sync.RWMutex
-	apiStreams   = map[string]APIStreamFunc{}
-)
-
-// RegisterAPIStream registers the stream implementation for an API adapter
-// identifier (see the API* constants). Adapters register themselves in init.
-func RegisterAPIStream(api string, fn APIStreamFunc) {
-	apiStreamsMu.Lock()
-	defer apiStreamsMu.Unlock()
-	if _, exists := apiStreams[api]; exists {
-		panic("duplicate API stream registration for " + api)
+// builtinAPIStreams 内置三家适配器，实例化即就绪
+func builtinAPIStreams() map[string]APIStreamFunc {
+	return map[string]APIStreamFunc{
+		APIOpenAIResponses:   openAIResponsesStream,
+		APIOpenAICompletions: openAICompletionsStream,
+		APIAnthropicMessages: anthropicMessagesStream,
 	}
-	apiStreams[api] = fn
-}
-
-func getAPIStream(api string) (APIStreamFunc, bool) {
-	apiStreamsMu.RLock()
-	defer apiStreamsMu.RUnlock()
-	fn, ok := apiStreams[api]
-	return fn, ok
 }
 
 // Provider describes a service endpoint that hosts models.
@@ -117,6 +103,7 @@ type Models struct {
 	mu        sync.RWMutex
 	models    map[string]*Model
 	providers map[string]*Provider
+	streams   map[string]APIStreamFunc
 	store     CredentialStore
 	opts      Options
 }
@@ -131,9 +118,26 @@ func NewModels(store CredentialStore, options ...Options) *Models {
 	return &Models{
 		models:    map[string]*Model{},
 		providers: map[string]*Provider{},
+		streams:   builtinAPIStreams(),
 		store:     store,
 		opts:      o,
 	}
+}
+
+// RegisterAPIStream installs or replaces the stream implementation for an API
+// adapter identifier (see the API* constants). Built-in adapters are seeded by
+// NewModels; hosts override or extend them here, per instance.
+func (m *Models) RegisterAPIStream(api string, fn APIStreamFunc) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.streams[api] = fn
+}
+
+func (m *Models) apiStream(api string) (APIStreamFunc, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	fn, ok := m.streams[api]
+	return fn, ok
 }
 
 // AddProvider registers a provider endpoint.
@@ -257,7 +261,7 @@ func (m *Models) Stream(model *Model, ctx *Context, opts *StreamOptions) *EventS
 		if model == nil {
 			return nil, errors.New("no model selected")
 		}
-		fn, ok := getAPIStream(model.API)
+		fn, ok := m.apiStream(model.API)
 		if !ok {
 			return nil, fmt.Errorf("no stream implementation for API %q (model %s)", model.API, model.ID)
 		}

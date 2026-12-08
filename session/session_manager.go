@@ -353,7 +353,12 @@ func sessionDisplayName(path string) string {
 	base := filepath.Base(path)
 	base = strings.TrimSuffix(base, ".jsonl")
 	if idx := strings.LastIndex(base, "_"); idx > 0 {
-		return strings.ReplaceAll(base[:idx], "T", " ")[:19]
+		ts := strings.ReplaceAll(base[:idx], "T", " ")
+		// 外部工具落盘的文件名未必守约定，截断前先判长度
+		if len(ts) > 19 {
+			return ts[:19]
+		}
+		return ts
 	}
 	return base
 }

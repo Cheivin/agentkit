@@ -1039,3 +1039,87 @@ func writeAgentSSEData(w http.ResponseWriter, datas ...string) {
 		fmt.Fprintf(w, "data: %s\n\n", d)
 	}
 }
+
+// TestBeforeRequestHook 提醒只进本次请求：追加在末尾、不写回对话记录、不 emit，
+// 且 turn 逐次请求递增
+func TestBeforeRequestHook(t *testing.T) {
+	const reminder = "REMINDER"
+	count := func(msgs []*ai.Message) int {
+		n := 0
+		for _, m := range msgs {
+			if m.Text() == reminder {
+				n++
+			}
+		}
+		return n
+	}
+
+	tool := &AgentTool{
+		Name: "noop", Label: "Noop", Description: "do nothing",
+		Parameters: map[string]any{"type": "object", "properties": map[string]any{}},
+		Execute: func(toolCallID string, params map[string]any, ctx context.Context, onUpdate AgentToolUpdateCallback) (*AgentToolResult, error) {
+			return &AgentToolResult{Content: []ai.ContentBlock{ai.TextBlock("ok")}}, nil
+		},
+	}
+
+	var turns []int
+	var requests [][]*ai.Message
+	var nextTurnNew [][]*ai.Message
+	a := NewAgent(AgentOptions{
+		Model: testModel(),
+		Tools: []*AgentTool{tool},
+		BeforeRequest: func(ctx *AgentContext, turn int) []*ai.Message {
+			turns = append(turns, turn)
+			return []*ai.Message{ai.NewUserTextMessage(reminder)}
+		},
+		PrepareNextTurn: func(ctx *TurnContext) (*TurnUpdate, error) {
+			nextTurnNew = append(nextTurnNew, ctx.NewMessages)
+			return nil, nil
+		},
+		StreamFn: fakeStream(
+			func(call int, ctx *ai.Context) *ai.Message {
+				requests = append(requests, ctx.Messages)
+				return toolCallStop("call_1", "noop", map[string]any{})
+			},
+			func(call int, ctx *ai.Context) *ai.Message {
+				requests = append(requests, ctx.Messages)
+				return textStop("done")
+			},
+		),
+	})
+
+	rec := collectEvents(a)
+	if err := a.Prompt("hello"); err != nil {
+		t.Fatalf("prompt: %v", err)
+	}
+
+	if len(turns) != 2 || turns[0] != 0 || turns[1] != 1 {
+		t.Fatalf("turns = %v, want [0 1]", turns)
+	}
+	// 提醒必须落在请求末尾，且每次请求只有当次注入的那一条
+	for i, msgs := range requests {
+		if last := msgs[len(msgs)-1]; last.Role != ai.RoleUser || last.Text() != reminder {
+			t.Fatalf("request %d tail = %+v, want the reminder", i, last)
+		}
+		if n := count(msgs); n != 1 {
+			t.Fatalf("request %d carries %d reminders, want 1", i, n)
+		}
+	}
+	// 写回对话记录会污染持久化与压缩预算，这三条通道一条都不能漏
+	if n := count(a.State().Messages); n != 0 {
+		t.Fatalf("transcript carries %d reminders", n)
+	}
+	for i, msgs := range nextTurnNew {
+		if n := count(msgs); n != 0 {
+			t.Fatalf("turn %d new messages carry %d reminders", i, n)
+		}
+	}
+	for _, ev := range rec.events {
+		if ev.Message != nil && ev.Message.Text() == reminder {
+			t.Fatalf("reminder emitted as a %s event", ev.Type)
+		}
+		if ev.Type == EventAgentEnd && count(ev.Messages) != 0 {
+			t.Fatalf("agent_end carries %d reminders", count(ev.Messages))
+		}
+	}
+}

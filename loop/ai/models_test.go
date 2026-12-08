@@ -67,6 +67,56 @@ func TestModelsUnknownAPI(t *testing.T) {
 	}
 }
 
+// TestRegisterAPIStreamPerInstance 注册表是实例级的：同名 API 在两个实例上各注册
+// 一次互不干扰，覆盖内置适配器也不 panic
+func TestRegisterAPIStreamPerInstance(t *testing.T) {
+	calls := map[string]int{}
+	fake := func(tag string) APIStreamFunc {
+		return func(*Model, *Context, *StreamOptions) *EventStream {
+			calls[tag]++
+			s := NewEventStream(1)
+			msg := NewAssistantMessage("fake", "fake", "m")
+			msg.StopReason = StopReasonStop
+			s.Push(DoneEvent(msg))
+			s.End(msg)
+			return s
+		}
+	}
+
+	first := NewModels(nil)
+	second := NewModels(nil)
+	first.RegisterAPIStream("fake-api", fake("first"))
+	second.RegisterAPIStream("fake-api", fake("second"))
+	// 覆盖内置适配器：旧的进程级注册表在这里会 panic
+	first.RegisterAPIStream(APIOpenAIResponses, fake("override"))
+
+	for _, c := range []struct {
+		m    *Models
+		api  string
+		want string
+	}{
+		{first, "fake-api", "first"},
+		{second, "fake-api", "second"},
+		{first, APIOpenAIResponses, "override"},
+	} {
+		c.m.AddModel(&Model{ID: "x", API: c.api, Provider: "p", BaseURL: "http://localhost:1"})
+		model, _ := c.m.GetModel("p", "x")
+		if _, _, err := collectStream(c.m.Stream(model, &Context{}, &StreamOptions{APIKey: "k"})); err != nil {
+			t.Fatalf("%s stream: %v", c.api, err)
+		}
+		if calls[c.want] != 1 {
+			t.Fatalf("%s called %d times, want 1 (calls=%v)", c.want, calls[c.want], calls)
+		}
+	}
+	// 另一个实例的内置适配器没被覆盖
+	if _, ok := second.apiStream(APIOpenAIResponses); !ok {
+		t.Fatalf("second instance lost its built-in adapter")
+	}
+	if calls["second"] != 1 || calls["override"] != 1 {
+		t.Fatalf("calls = %v", calls)
+	}
+}
+
 func TestModelsLocalNoKeyRequired(t *testing.T) {
 	srv := newResponsesServer(t, nil)
 	defer srv.Close()

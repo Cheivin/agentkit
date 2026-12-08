@@ -81,6 +81,13 @@ func TestSkillTool(t *testing.T) {
 	}
 }
 
+// TestParseSkillBareFrontmatter 内容恰为 --- 时不得越界，按无 frontmatter 处理
+func TestParseSkillBareFrontmatter(t *testing.T) {
+	if _, ok := parseSkill("demo.md", []byte("---")); ok {
+		t.Fatal("bare frontmatter should not parse as a skill")
+	}
+}
+
 func TestFormatSkillsForPromptInstructions(t *testing.T) {
 	_, loaded := testSkillDir(t)
 	formatted := FormatSkillsForPrompt(loaded)

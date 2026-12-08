@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -221,6 +222,62 @@ func TestUnattendedPolicy(t *testing.T) {
 	if got, _ := rd.Decide(CheckContext{ToolName: "read", Args: map[string]any{"path": "/tmp/proj/a.txt"}}); got != Deny {
 		t.Errorf("explicit deny loosened = %v, want deny", got)
 	}
+}
+
+// TestUnattendedPolicyDetached 派生策略与 base 脱钩：往 base 合并规则不得改掉
+// 无人值守会话已收紧的结果
+func TestUnattendedPolicyDetached(t *testing.T) {
+	base := policyFrom(t, `{"tools": {"read": "allow"}, "bash": [{"pattern": "git *", "decision": "allow"}], "humanOnly": ["sudo *"]}`)
+	restricted := UnattendedPolicy(base, "/tmp/doge-uploads")
+
+	base.Tools["write"] = "allow"
+	base.Bash[0].Decision = "deny"
+	base.Bash = append(base.Bash, BashRule{Pattern: "rm *", Decision: "allow"})
+	base.HumanOnly[0] = "curl *"
+
+	if _, ok := restricted.Tools["write"]; ok {
+		t.Fatalf("derived tools gained %q from base mutation: %v", "write", restricted.Tools)
+	}
+	if len(restricted.Bash) != 1 || restricted.Bash[0].Decision != "allow" {
+		t.Fatalf("derived bash = %+v, want the pre-mutation rules", restricted.Bash)
+	}
+	if len(restricted.HumanOnly) != 1 || restricted.HumanOnly[0] != "sudo *" {
+		t.Fatalf("derived humanOnly = %v, want [sudo *]", restricted.HumanOnly)
+	}
+}
+
+// TestDeciderCwdRace 路径守卫读 cwd 必须与 SetCwd 互斥（-race 下验证）
+func TestDeciderCwdRace(t *testing.T) {
+	d := NewDecider(policyFrom(t, `{"special": {"externalDirectory": "deny"}}`), "/tmp/proj", nil)
+	ctx := CheckContext{ToolName: "read", Args: map[string]any{"path": "a.txt"}}
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer close(done)
+		for i := 0; i < 2000; i++ {
+			d.SetCwd("/tmp/proj")
+			d.SetCwd("/tmp/other")
+		}
+	}()
+
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				d.Decide(ctx)
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 type fakeAsk struct {

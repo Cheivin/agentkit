@@ -10,10 +10,6 @@ import (
 	"strings"
 )
 
-func init() {
-	RegisterAPIStream(APIOpenAIResponses, openAIResponsesStream)
-}
-
 // errStopSSE is returned from the SSE callback to stop iteration after a
 // terminal response event was processed.
 var errStopSSE = errors.New("stop sse iteration")

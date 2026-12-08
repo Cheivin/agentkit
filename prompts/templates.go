@@ -40,7 +40,8 @@ func LoadPromptTemplates(dirs ...string) []PromptTemplate {
 				FilePath: path,
 				Content:  string(data),
 			}
-			if strings.HasPrefix(t.Content, "---") {
+			// 短于分隔符时无 frontmatter，避免 t.Content[4:] 越界
+			if len(t.Content) > 3 && strings.HasPrefix(t.Content, "---") {
 				if end := strings.Index(t.Content[4:], "---"); end >= 0 {
 					fm := t.Content[4 : 4+end]
 					start := 4 + end + 3

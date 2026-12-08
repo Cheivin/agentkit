@@ -188,7 +188,7 @@ func runCodeScript(ctx context.Context, caller CodeCaller, language, script stri
 	defer hostEnd.Close()
 	defer childEnd.Close()
 
-	cmd := exec.CommandContext(runCtx, runtime, scriptPath)
+	cmd := exec.Command(runtime, scriptPath)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Dir = dir
 	// fd 3 in the child is the RPC channel.
@@ -245,13 +245,30 @@ func runCodeScript(ctx context.Context, caller CodeCaller, language, script stri
 		}
 	}()
 
-	err = cmd.Run()
+	if err := cmd.Start(); err != nil {
+		return "", err
+	}
+	// 到期即杀整个进程组：脚本留下的后台进程可能继承 stdout 管道，
+	// 等 Wait 返回再杀就晚了（Wait 会一直等管道 EOF）
+	watchDone := make(chan struct{})
+	watchExited := make(chan struct{})
+	go func() {
+		defer close(watchExited)
+		select {
+		case <-runCtx.Done():
+			killProcessGroup(cmd)
+		case <-watchDone:
+		}
+	}()
+	err = cmd.Wait()
+	// 回收后再放行看门狗，避免延迟的 kill 打到被复用的 pid
+	close(watchDone)
+	<-watchExited
 	// The child is gone: close the host end so the RPC reader sees EOF
 	// and the server goroutine exits.
 	hostEnd.Close()
 	<-rpcDone
 	if runCtx.Err() == context.DeadlineExceeded {
-		killProcessGroup(cmd)
 		return "", fmt.Errorf("code script timed out after %ds", timeout)
 	}
 	if err != nil {

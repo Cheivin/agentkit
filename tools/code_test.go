@@ -114,6 +114,33 @@ func TestCodeToolTimeout(t *testing.T) {
 	}
 }
 
+// TestCodeToolTimeoutWithLeakedChild 脚本留下的后台进程继承 stdout 管道：
+// 超时必须杀掉整个进程组，否则 Wait 会一直等管道 EOF
+func TestCodeToolTimeoutWithLeakedChild(t *testing.T) {
+	ops := &Operations{CodeCaller: fakeCaller, EnvPrefix: "DOGE"}
+
+	start := time.Now()
+	tool := CodeTool(ops)
+	result, err := tool.Execute("t6", map[string]any{
+		"language": "python",
+		"script": `
+import subprocess
+subprocess.Popen(["sleep", "30"])
+print("spawned")
+`,
+		"timeout": float64(2),
+	}, context.Background(), nil)
+	if err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 10*time.Second {
+		t.Fatalf("timeout took %v, want prompt return", elapsed)
+	}
+	if !strings.Contains(result.Content[0].Text, "timed out") {
+		t.Fatalf("timeout message = %q", result.Content[0].Text)
+	}
+}
+
 func TestCodeToolMissingRuntime(t *testing.T) {
 	// Force a bogus runtime to verify the probe error path.
 	t.Setenv("DOGE_CODE_RUNTIME", "definitely-not-a-runtime")

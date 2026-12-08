@@ -28,6 +28,7 @@ type loopConfig struct {
 	beforeToolCall  func(ctx BeforeToolCallContext) (*BeforeToolCallResult, error)
 	afterToolCall   func(ctx AfterToolCallContext) (*AfterToolCallResult, error)
 	prepareNextTurn func(ctx *TurnContext) (*TurnUpdate, error)
+	beforeRequest   func(ctx *AgentContext, turn int) []*ai.Message
 	getAPIKey       func(provider string) string
 
 	getSteeringMessages func() []*ai.Message
@@ -106,6 +107,8 @@ func runLoopBody(current *AgentContext, newMessages []*ai.Message, config *loopC
 	}()
 	// Check for steering messages at start (user may have typed while waiting).
 	pending := config.getSteeringMessages()
+	// turn 是本次运行内的请求序号，跨内外两层循环累计
+	turn := 0
 
 	for {
 		hasMoreToolCalls := true
@@ -135,7 +138,8 @@ func runLoopBody(current *AgentContext, newMessages []*ai.Message, config *loopC
 			}
 
 			// Stream the assistant response.
-			message, err := streamAssistantResponse(current, config, emit, ctx)
+			message, err := streamAssistantResponse(current, config, emit, ctx, turn)
+			turn++
 			if err != nil {
 				config.logger.Warn("agent stream aborted", "session", config.sessionID, "err", err)
 				return err
@@ -227,15 +231,21 @@ func runLoopBody(current *AgentContext, newMessages []*ai.Message, config *loopC
 
 // streamAssistantResponse streams one assistant response, emitting message
 // lifecycle events and appending the message to the context.
-func streamAssistantResponse(current *AgentContext, config *loopConfig, emit func(AgentEvent) error, ctx context.Context) (*ai.Message, error) {
+func streamAssistantResponse(current *AgentContext, config *loopConfig, emit func(AgentEvent) error, ctx context.Context, turn int) (*ai.Message, error) {
 	model := config.model
 	if model == nil {
 		return aiMessageError("no model selected"), nil
 	}
 
+	messages := stripOrphanedToolCalls(current.Messages)
+	// 提醒只进本次请求：追加到末尾保住前缀缓存，且不写回 current.Messages
+	if config.beforeRequest != nil {
+		messages = append(messages, config.beforeRequest(current, turn)...)
+	}
+
 	llmCtx := &ai.Context{
 		SystemPrompt: current.SystemPrompt,
-		Messages:     stripOrphanedToolCalls(current.Messages),
+		Messages:     messages,
 		Tools:        toolsToLlm(current.Tools),
 	}
 

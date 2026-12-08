@@ -2,6 +2,7 @@ package ai
 
 import (
 	"encoding/json"
+	"sync"
 	"testing"
 )
 
@@ -198,6 +199,62 @@ func TestPiSessionLineCompat(t *testing.T) {
 	if m.Timestamp != 1750000000000 {
 		t.Errorf("timestamp mismatch: %d", m.Timestamp)
 	}
+}
+
+// TestBlocksSnapshot 快照与后续写入脱钩，读者遍历时不受流式追加影响
+func TestBlocksSnapshot(t *testing.T) {
+	m := NewAssistantMessage("openai-completions", "openai", "gpt-5.2")
+	m.Content = []ContentBlock{TextBlock("a")}
+	snap := m.Blocks()
+	m.mu.Lock()
+	m.Content[0].Text = "ab"
+	m.Content = append(m.Content, TextBlock("c"))
+	m.mu.Unlock()
+	if len(snap) != 1 || snap[0].Text != "a" {
+		t.Fatalf("snapshot = %+v, want the pre-mutation state", snap)
+	}
+}
+
+// TestMessageReadersRaceWithStreaming 读者与适配器的持锁写入并发：Text /
+// Blocks / Clone / MarshalJSON 一条都不能裸读 Content（-race 下验证）
+func TestMessageReadersRaceWithStreaming(t *testing.T) {
+	m := NewAssistantMessage("openai-completions", "openai", "gpt-5.2")
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer close(done)
+		for i := 0; i < 2000; i++ {
+			m.mu.Lock()
+			if len(m.Content) == 0 || m.Content[len(m.Content)-1].Type != ContentTypeText {
+				m.Content = append(m.Content, ContentBlock{Type: ContentTypeText})
+			}
+			idx := len(m.Content) - 1
+			m.Content[idx].Text += "x"
+			m.mu.Unlock()
+		}
+	}()
+
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				_ = m.Text()
+				_ = m.Blocks()
+				_ = m.Clone()
+				_, _ = json.Marshal(m)
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 // TestCalculateCostCacheNotDoubleCharged verifies the cached portion of the

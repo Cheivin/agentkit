@@ -81,6 +81,18 @@ func TestReadTool(t *testing.T) {
 	}
 }
 
+// TestReadToolOffsetBeyondEOF offset 超出文件行数：返回行数提示而不是切片 panic
+func TestReadToolOffsetBeyondEOF(t *testing.T) {
+	dir := tmpDir(t)
+	path := filepath.Join(dir, "a.txt")
+	writeFile(t, path, "line1\nline2\nline3\n")
+
+	r := runTool(t, ReadTool(LocalOperations()), map[string]any{"path": path, "offset": 100.0})
+	if text := resultText(r); !strings.Contains(text, "offset 100 exceeds the file's 4 lines") {
+		t.Fatalf("offset beyond EOF = %q", text)
+	}
+}
+
 func TestReadToolImage(t *testing.T) {
 	dir := tmpDir(t)
 	path := filepath.Join(dir, "img.png")

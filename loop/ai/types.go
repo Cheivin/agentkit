@@ -258,6 +258,9 @@ func NewAssistantMessage(api, provider, model string) *Message {
 
 // Text 返回消息中所有文本块的拼接内容
 func (m *Message) Text() string {
+	// 流式消息边写边推事件，读者必须与适配器的写入互斥
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	var out string
 	for _, b := range m.Content {
 		if b.Type == ContentTypeText {
@@ -265,6 +268,13 @@ func (m *Message) Text() string {
 		}
 	}
 	return out
+}
+
+// Blocks 返回内容块快照，读者可脱离消息锁安全遍历
+func (m *Message) Blocks() []ContentBlock {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return append([]ContentBlock(nil), m.Content...)
 }
 
 // Clone 返回消息的深拷贝，安全传递给生命周期更长的消费者

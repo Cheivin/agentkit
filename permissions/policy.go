@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -95,7 +96,6 @@ const (
 // decision} objects or a plain object map (object key order is preserved
 // for last-match-wins semantics; specificity sorting applies either way).
 func (p *Policy) UnmarshalJSON(data []byte) error {
-	type alias Policy
 	var raw struct {
 		DefaultPolicy map[string]string `json:"defaultPolicy"`
 		Tools         map[string]string `json:"tools"`
@@ -308,6 +308,10 @@ func UnattendedPolicy(base *Policy, allowExternalDirs ...string) *Policy {
 		base = &Policy{}
 	}
 	cp := *base
+	// 派生策略不得与 base 共享可变容器：后续往 base 合并规则会悄悄改掉收紧结果
+	cp.Tools = maps.Clone(base.Tools)
+	cp.Bash = append([]BashRule(nil), base.Bash...)
+	cp.HumanOnly = append([]string(nil), base.HumanOnly...)
 	cp.Special.ExternalDirectory = string(Deny)
 	dirs := make([]string, 0, len(allowExternalDirs))
 	for _, d := range allowExternalDirs {

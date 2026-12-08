@@ -9,10 +9,6 @@ import (
 	"strings"
 )
 
-func init() {
-	RegisterAPIStream(APIOpenAICompletions, openAICompletionsStream)
-}
-
 // openAICompletionsStream streams a request to the OpenAI Chat Completions
 // API (POST /chat/completions), which is the de-facto standard protocol of
 // OpenAI-compatible services (DeepSeek, Qwen, Moonshot, etc.).

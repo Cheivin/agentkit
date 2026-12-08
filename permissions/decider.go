@@ -108,6 +108,13 @@ func (d *Decider) SetCwd(cwd string) {
 	d.cwd = cwd
 }
 
+// cwdSnapshot 读取当前工作目录，与 SetCwd 互斥
+func (d *Decider) cwdSnapshot() string {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.cwd
+}
+
 // SetAskHandler installs or replaces the interactive ask handler; a nil
 // handler keeps decisions unattended (risk-classified autoDecide).
 
@@ -380,11 +387,13 @@ func (d *Decider) decidePathGuard(ctx CheckContext) Decision {
 	if path == "" {
 		return Allow
 	}
-	abs, err := resolvePath(d.cwd, path)
+	// 两次读 cwd 必须同值：中途 SetCwd 会让路径判定自相矛盾
+	cwd := d.cwdSnapshot()
+	abs, err := resolvePath(cwd, path)
 	if err != nil {
 		return Deny
 	}
-	if withinDir(d.cwd, abs) {
+	if withinDir(cwd, abs) {
 		return Allow
 	}
 	decision := Decision(d.policy().Special.ExternalDirectory)

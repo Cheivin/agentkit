@@ -9,10 +9,6 @@ import (
 	"net/http"
 )
 
-func init() {
-	RegisterAPIStream(APIAnthropicMessages, anthropicMessagesStream)
-}
-
 const anthropicVersion = "2023-06-01"
 
 // anthropicMessagesStream streams a request to the Anthropic Messages API
