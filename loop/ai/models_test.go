@@ -213,3 +213,28 @@ func TestAllModelsSorted(t *testing.T) {
 		}
 	}
 }
+
+func TestApplySessionAffinityHeadersOpenaiSendsSuperset(t *testing.T) {
+	// MianBa 网关口径：按各自命名识别会话 id 的缓存网关可能只认
+	// x-session-id / x-opencode-session，openai 档一次发全五个
+	m := &Model{SessionAffinity: "openai"}
+	headers := map[string]string{}
+	applySessionAffinityHeaders(headers, m, &StreamOptions{SessionID: "sess-9"})
+	for _, k := range []string{"session_id", "x-client-request-id", "x-session-affinity", "x-session-id", "x-opencode-session"} {
+		if headers[k] != "sess-9" {
+			t.Fatalf("openai affinity must send %s, got %q", k, headers[k])
+		}
+	}
+
+	// 未启用 / 无会话 id 时不发
+	h0 := map[string]string{}
+	applySessionAffinityHeaders(h0, &Model{}, &StreamOptions{SessionID: "x"})
+	if len(h0) != 0 {
+		t.Fatalf("empty affinity must send nothing")
+	}
+	h2 := map[string]string{}
+	applySessionAffinityHeaders(h2, m, &StreamOptions{})
+	if len(h2) != 0 {
+		t.Fatalf("missing session id must send nothing")
+	}
+}

@@ -25,11 +25,13 @@ type loopConfig struct {
 	streamFn      StreamFn
 	toolExecution ToolExecutionMode
 
-	beforeToolCall  func(ctx BeforeToolCallContext) (*BeforeToolCallResult, error)
-	afterToolCall   func(ctx AfterToolCallContext) (*AfterToolCallResult, error)
-	prepareNextTurn func(ctx *TurnContext) (*TurnUpdate, error)
-	beforeRequest   func(ctx *AgentContext, turn int) []*ai.Message
-	getAPIKey       func(provider string) string
+	beforeToolCall   func(ctx BeforeToolCallContext) (*BeforeToolCallResult, error)
+	afterToolCall    func(ctx AfterToolCallContext) (*AfterToolCallResult, error)
+	prepareNextTurns []func(ctx context.Context, c *TurnContext) (*TurnUpdate, error)
+	turnStopping     []TurnStoppingHandler
+	guardrails       *guardrailController
+	beforeRequest    func(ctx *AgentContext, turn int) []*ai.Message
+	getAPIKey        func(provider string) string
 
 	getSteeringMessages func() []*ai.Message
 	getFollowUpMessages func() []*ai.Message
@@ -109,6 +111,8 @@ func runLoopBody(current *AgentContext, newMessages []*ai.Message, config *loopC
 	pending := config.getSteeringMessages()
 	// turn 是本次运行内的请求序号，跨内外两层循环累计
 	turn := 0
+	// lastAssistant 是最近一条助手消息，TurnStopping 阶段要拿它做终检
+	var lastAssistant *ai.Message
 
 	for {
 		hasMoreToolCalls := true
@@ -145,6 +149,7 @@ func runLoopBody(current *AgentContext, newMessages []*ai.Message, config *loopC
 				return err
 			}
 			newMessages = append(newMessages, message)
+			lastAssistant = message
 
 			if message.StopReason == ai.StopReasonError || message.StopReason == ai.StopReasonAborted {
 				config.logger.Warn("agent stream ended", "session", config.sessionID, "reason", message.StopReason, "err", message.ErrorMessage)
@@ -158,15 +163,7 @@ func runLoopBody(current *AgentContext, newMessages []*ai.Message, config *loopC
 			var toolResults []*ai.Message
 			hasMoreToolCalls = false
 			if calls := toolCallsOf(message); len(calls) > 0 {
-				var executed toolBatch
-				if message.StopReason == ai.StopReasonLength {
-					// Output hit the token limit: every tool call may carry
-					// truncated arguments. Fail them all instead of executing
-					// potentially borked calls.
-					executed = failTruncatedToolCalls(calls, emit)
-				} else {
-					executed = executeToolCalls(current, message, config, emit, ctx)
-				}
+				executed := executeToolBatch(current, message, calls, config, emit, ctx)
 				toolResults = executed.messages
 				hasMoreToolCalls = !executed.terminate
 				for _, r := range toolResults {
@@ -181,14 +178,18 @@ func runLoopBody(current *AgentContext, newMessages []*ai.Message, config *loopC
 					}
 					return executed.err
 				}
+			} else if config.guardrails != nil {
+				// 收尾轮：全局无产出计数清零
+				config.guardrails.afterAssistant(message, false)
 			}
 
 			if err := emit(AgentEvent{Type: EventTurnEnd, Message: message, ToolResults: toolResults}); err != nil {
 				return err
 			}
 
-			if config.prepareNextTurn != nil {
-				update, err := config.prepareNextTurn(&TurnContext{
+			// 轮后处理器：构造期 PrepareNextTurn 在前，AddPrepareNextTurn 注册的按序在后
+			for _, h := range config.prepareNextTurns {
+				update, err := h(ctx, &TurnContext{
 					Message:     message,
 					ToolResults: toolResults,
 					Context:     current,
@@ -207,12 +208,33 @@ func runLoopBody(current *AgentContext, newMessages []*ai.Message, config *loopC
 					if update.ThinkingLevel != nil {
 						config.thinkingLevel = *update.ThinkingLevel
 					}
+					if len(update.Messages) > 0 {
+						pending = append(pending, update.Messages...)
+					}
 				}
 			}
 
-			pending = config.getSteeringMessages()
-			if len(pending) > 0 {
-				config.logger.Debug("agent steering messages injected", "session", config.sessionID, "count", len(pending))
+			if steered := config.getSteeringMessages(); len(steered) > 0 {
+				pending = append(pending, steered...)
+				config.logger.Debug("agent steering messages injected", "session", config.sessionID, "count", len(steered))
+			}
+		}
+
+		// 主模型不再发起工具调用：终检阶段可否决停止，注入消息后回到采样
+		if len(config.turnStopping) > 0 && lastAssistant != nil {
+			decision, err := runTurnStopping(ctx, TurnStoppingContext{
+				Message:     lastAssistant,
+				Context:     current,
+				NewMessages: newMessages,
+			}, config.turnStopping)
+			if err != nil {
+				config.logger.Warn("agent turn stopping failed", "session", config.sessionID, "err", err)
+				return err
+			}
+			if decision != nil && decision.Continue {
+				config.logger.Debug("agent turn stopping vetoed", "session", config.sessionID, "messages", len(decision.Messages))
+				pending = append(pending, decision.Messages...)
+				continue
 			}
 		}
 
@@ -229,6 +251,62 @@ func runLoopBody(current *AgentContext, newMessages []*ai.Message, config *loopC
 	return emit(AgentEvent{Type: EventAgentEnd, Messages: newMessages})
 }
 
+// executeToolBatch 装配一批工具调用：先过护栏预检（maxTurns / 全局无产出硬停），
+// 截断保护，最后正常执行
+func executeToolBatch(current *AgentContext, assistant *ai.Message, calls []ai.ContentBlock, config *loopConfig, emit func(AgentEvent) error, ctx context.Context) toolBatch {
+	if reason := config.guardrails.checkMaxTurns(); reason != "" {
+		return haltToolCalls(calls, emit, reason, true)
+	}
+	if reason, terminate := config.guardrails.afterAssistant(assistant, true); reason != "" {
+		return haltToolCalls(calls, emit, reason, terminate)
+	}
+	if assistant.StopReason == ai.StopReasonLength {
+		// Output hit the token limit: every tool call may carry
+		// truncated arguments. Fail them all instead of executing
+		// potentially borked calls.
+		return failTruncatedToolCalls(calls, emit)
+	}
+	batch := executeToolCalls(current, assistant, config, emit, ctx)
+	config.guardrails.recordToolTurn()
+	return batch
+}
+
+// haltToolCalls 以护栏原因终结本批工具调用：不执行，全部换成合成错误结果；
+// terminate 为 true 时本轮后直接退出内层循环
+func haltToolCalls(calls []ai.ContentBlock, emit func(AgentEvent) error, reason string, terminate bool) toolBatch {
+	var messages []*ai.Message
+	for _, call := range calls {
+		_ = emit(AgentEvent{Type: EventToolExecutionStart, ToolCallID: call.ToolCallID, ToolName: call.ToolName, Args: call.Arguments})
+		f := finalizedToolCall{
+			toolCall: call,
+			result:   &AgentToolResult{Content: []ai.ContentBlock{ai.TextBlock(reason)}},
+			isError:  true,
+		}
+		_ = emitToolExecutionEnd(f, emit)
+		tr := toolResultMessage(f)
+		_ = emitMessagePair(emit, tr)
+		messages = append(messages, tr)
+	}
+	return toolBatch{messages: messages, terminate: terminate}
+}
+
+// runTurnStopping 依次调用终检者，第一个否决即生效（bail），其余不再调用
+func runTurnStopping(ctx context.Context, c TurnStoppingContext, handlers []TurnStoppingHandler) (*TurnStoppingDecision, error) {
+	for _, h := range handlers {
+		if h == nil {
+			continue
+		}
+		decision, err := h(ctx, c)
+		if err != nil {
+			return nil, err
+		}
+		if decision != nil && decision.Continue {
+			return decision, nil
+		}
+	}
+	return nil, nil
+}
+
 // streamAssistantResponse streams one assistant response, emitting message
 // lifecycle events and appending the message to the context.
 func streamAssistantResponse(current *AgentContext, config *loopConfig, emit func(AgentEvent) error, ctx context.Context, turn int) (*ai.Message, error) {
@@ -242,6 +320,8 @@ func streamAssistantResponse(current *AgentContext, config *loopConfig, emit fun
 	if config.beforeRequest != nil {
 		messages = append(messages, config.beforeRequest(current, turn)...)
 	}
+	// 护栏全局提醒同样只进本次请求（与 beforeRequest 同一红线）
+	messages = append(messages, config.guardrails.takeNotices()...)
 
 	llmCtx := &ai.Context{
 		SystemPrompt: current.SystemPrompt,
@@ -399,8 +479,9 @@ func executeToolCallsParallel(current *AgentContext, assistant *ai.Message, call
 	// Preflight sequentially (validation + beforeToolCall), then run the
 	// allowed tools concurrently; report results in source order.
 	type entry struct {
-		call     ai.ContentBlock
-		finalize func(toolCtx context.Context) (finalizedToolCall, error)
+		call      ai.ContentBlock
+		immediate bool
+		finalize  func(toolCtx context.Context) (finalizedToolCall, error)
 	}
 	entries := make([]entry, 0, len(calls))
 	for _, call := range calls {
@@ -416,7 +497,7 @@ func executeToolCallsParallel(current *AgentContext, assistant *ai.Message, call
 				return toolBatch{terminate: true, err: err}
 			}
 			f := *immediate
-			entries = append(entries, entry{call: call, finalize: func(context.Context) (finalizedToolCall, error) { return f, nil }})
+			entries = append(entries, entry{call: call, immediate: true, finalize: func(context.Context) (finalizedToolCall, error) { return f, nil }})
 			continue
 		}
 		entries = append(entries, entry{call: call, finalize: func(toolCtx context.Context) (finalizedToolCall, error) {
@@ -535,7 +616,12 @@ waitLoop:
 
 	var messages []*ai.Message
 	var finalized []finalizedToolCall
-	for _, f := range results {
+	for i, f := range results {
+		// 护栏在主协程按源序观测实际执行的工具，避免并发 goroutine 竞争控制器状态，
+		// 也避免把被拦截/中断的调用重复计入空转
+		if !entries[i].immediate && (doneBeforeCancel == nil || doneBeforeCancel[i]) {
+			f = config.guardrails.observe(f)
+		}
 		finalized = append(finalized, f)
 		tr := toolResultMessage(f)
 		if err := emitMessagePair(emit, tr); err != nil {
@@ -583,6 +669,7 @@ func runOneToolCall(current *AgentContext, assistant *ai.Message, call ai.Conten
 		if err != nil {
 			return finalizedToolCall{}, err
 		}
+		f = config.guardrails.observe(f)
 	}
 	if err := emitToolExecutionEnd(f, emit); err != nil {
 		return finalizedToolCall{}, err
@@ -723,6 +810,15 @@ func prepareToolCall(current *AgentContext, assistant *ai.Message, call ai.Conte
 				isError:  true,
 			}, nil
 		}
+	}
+	// 护栏熔断预检：达到阈值的重复调用在执行前拦截
+	if reason := config.guardrails.beforeTool(call.ToolName, argsMap); reason != "" {
+		config.logger.Warn("agent tool blocked by guardrails", "session", config.sessionID, "tool", call.ToolName)
+		return nil, &finalizedToolCall{
+			toolCall: call,
+			result:   &AgentToolResult{Content: []ai.ContentBlock{ai.TextBlock(reason)}},
+			isError:  true,
+		}, nil
 	}
 	if ctx.Err() != nil {
 		return nil, &finalizedToolCall{

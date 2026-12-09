@@ -31,7 +31,15 @@ type AgentOptions struct {
 	// 钩子函数
 	BeforeToolCall  func(ctx BeforeToolCallContext) (*BeforeToolCallResult, error)
 	AfterToolCall   func(ctx AfterToolCallContext) (*AfterToolCallResult, error)
-	PrepareNextTurn func(ctx *TurnContext) (*TurnUpdate, error)
+	PrepareNextTurn func(ctx context.Context, c *TurnContext) (*TurnUpdate, error)
+
+	// TurnStopping 在主模型不再发起工具调用、即将回复用户时依次调用：终检
+	// 可以否决停止（Continue=true）并注入消息回到采样。nil = 不介入。
+	TurnStopping []TurnStoppingHandler
+
+	// Guardrails 防死循环护栏；nil = 不启用。启用后默认只 warn 不阻断，
+	// 阈值见包内常量；幂等/变更工具集合经 ClassifyTool 与下游共享。
+	Guardrails *GuardrailsOptions
 
 	// BeforeRequest 在每次采样请求前调用，turn 为本次运行内的请求序号（从 0 起）。
 	// 返回的消息只进本次请求的上下文，不写回对话记录、不 emit、不持久化。
@@ -63,12 +71,15 @@ type Agent struct {
 
 	state AgentState
 
-	listeners []*listenerEntry
-	steeringQ *PendingQueue
-	followUpQ *PendingQueue
-	streamFn  StreamFn
-	opts      AgentOptions
-	activeRun *activeRun
+	listeners        []*listenerEntry
+	steeringQ        *PendingQueue
+	followUpQ        *PendingQueue
+	streamFn         StreamFn
+	opts             AgentOptions
+	prepareNextTurns []*prepareEntry
+	turnStopping     []*stoppingEntry
+	guardrailSigs    []*signalEntry
+	activeRun        *activeRun
 }
 
 // NewAgent 创建 Agent
@@ -85,6 +96,14 @@ func NewAgent(options AgentOptions) *Agent {
 	if options.ToolExecution == "" {
 		options.ToolExecution = ToolExecutionParallel
 	}
+	var prepareHooks []*prepareEntry
+	if options.PrepareNextTurn != nil {
+		prepareHooks = append(prepareHooks, &prepareEntry{fn: options.PrepareNextTurn})
+	}
+	var sigHooks []*signalEntry
+	if options.Guardrails != nil && options.Guardrails.OnSignal != nil {
+		sigHooks = append(sigHooks, &signalEntry{fn: options.Guardrails.OnSignal})
+	}
 	a := &Agent{
 		state: AgentState{
 			SystemPrompt:     options.SystemPrompt,
@@ -94,12 +113,26 @@ func NewAgent(options AgentOptions) *Agent {
 			Messages:         append([]*ai.Message{}, options.Messages...),
 			PendingToolCalls: map[string]bool{},
 		},
-		steeringQ: newPendingQueue(options.SteeringMode),
-		followUpQ: newPendingQueue(options.FollowUpMode),
-		streamFn:  options.StreamFn,
-		opts:      options,
+		steeringQ:        newPendingQueue(options.SteeringMode),
+		followUpQ:        newPendingQueue(options.FollowUpMode),
+		streamFn:         options.StreamFn,
+		opts:             options,
+		prepareNextTurns: prepareHooks,
+		turnStopping:     stoppingEntries(options.TurnStopping),
+		guardrailSigs:    sigHooks,
 	}
 	return a
+}
+
+// stoppingEntries 构造期收尾终检者转成条目切片
+func stoppingEntries(handlers []TurnStoppingHandler) []*stoppingEntry {
+	out := make([]*stoppingEntry, 0, len(handlers))
+	for _, h := range handlers {
+		if h != nil {
+			out = append(out, &stoppingEntry{fn: h})
+		}
+	}
+	return out
 }
 
 // State 返回 agent 状态的副本
@@ -156,6 +189,87 @@ func (a *Agent) SetMessages(messages []*ai.Message) {
 	a.state.Messages = append([]*ai.Message{}, messages...)
 }
 
+// AddTurnStopping 追加一个收尾终检处理器（与构造期 TurnStopping 顺序共存），
+// 返回幂等的移除函数（nil handler 返回空操作）
+func (a *Agent) AddTurnStopping(h TurnStoppingHandler) func() {
+	if h == nil {
+		return func() {}
+	}
+	e := &stoppingEntry{fn: h}
+	a.mu.Lock()
+	a.turnStopping = append(a.turnStopping, e)
+	a.mu.Unlock()
+	return removeEntryFn(a, e, func() []*stoppingEntry { return a.turnStopping },
+		func(s []*stoppingEntry) { a.turnStopping = s })
+}
+
+// AddPrepareNextTurn 追加一个轮后处理器（按注册顺序在构造期 PrepareNextTurn 之后
+// 运行），返回幂等的移除函数（nil handler 返回空操作）
+func (a *Agent) AddPrepareNextTurn(h func(ctx context.Context, c *TurnContext) (*TurnUpdate, error)) func() {
+	if h == nil {
+		return func() {}
+	}
+	e := &prepareEntry{fn: h}
+	a.mu.Lock()
+	a.prepareNextTurns = append(a.prepareNextTurns, e)
+	a.mu.Unlock()
+	return removeEntryFn(a, e, func() []*prepareEntry { return a.prepareNextTurns },
+		func(s []*prepareEntry) { a.prepareNextTurns = s })
+}
+
+// AddGuardrailSignal 追加一个护栏信号订阅者（与 Guardrails.OnSignal 共存），
+// 返回幂等的移除函数（nil fn 返回空操作）
+func (a *Agent) AddGuardrailSignal(fn func(Signal)) func() {
+	if fn == nil {
+		return func() {}
+	}
+	e := &signalEntry{fn: fn}
+	a.mu.Lock()
+	a.guardrailSigs = append(a.guardrailSigs, e)
+	a.mu.Unlock()
+	return removeEntryFn(a, e, func() []*signalEntry { return a.guardrailSigs },
+		func(s []*signalEntry) { a.guardrailSigs = s })
+}
+
+// removeEntryFn 生成按条目指针身份移除的幂等闭包（与 Subscribe 的取消同一模式）；
+// getter/setter 在锁内执行
+func removeEntryFn[T any](a *Agent, e *T, get func() []*T, set func([]*T)) func() {
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			s := get()
+			for i, x := range s {
+				if x == e {
+					set(append(s[:i], s[i+1:]...))
+					return
+				}
+			}
+		})
+	}
+}
+
+// GuardrailsEnabled 报告本实例是否已启用护栏
+func (a *Agent) GuardrailsEnabled() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.opts.Guardrails != nil
+}
+
+// GuardrailsIdempotentTools 返回护栏生效的幂等（只读）工具集合（未启用返回 nil）
+func (a *Agent) GuardrailsIdempotentTools() map[string]bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.opts.Guardrails == nil {
+		return nil
+	}
+	if a.opts.Guardrails.IdempotentTools != nil {
+		return cloneBoolMap(a.opts.Guardrails.IdempotentTools)
+	}
+	return cloneBoolMap(DefaultIdempotentTools)
+}
+
 // ResetQueues 清空所有队列消息
 func (a *Agent) ResetQueues() {
 	a.steeringQ.Clear()
@@ -166,6 +280,21 @@ func (a *Agent) ResetQueues() {
 type listenerEntry struct {
 	fn AgentListener
 }
+
+type (
+	// prepareEntry 轮后处理器条目，按指针身份移除
+	prepareEntry struct {
+		fn func(ctx context.Context, c *TurnContext) (*TurnUpdate, error)
+	}
+	// stoppingEntry 收尾终检者条目，按指针身份移除
+	stoppingEntry struct {
+		fn TurnStoppingHandler
+	}
+	// signalEntry 护栏信号订阅者条目，按指针身份移除
+	signalEntry struct {
+		fn func(Signal)
+	}
+)
 
 // Subscribe 注册事件监听器，返回取消订阅函数
 func (a *Agent) Subscribe(listener AgentListener) func() {
@@ -237,6 +366,14 @@ func (a *Agent) Reset() {
 
 // Prompt 从文本或消息启动新的 prompt
 func (a *Agent) Prompt(input any) error {
+	return a.PromptContext(context.Background(), input)
+}
+
+// PromptContext 同 Prompt，父 ctx 取消传播到本次运行（子 agent 跟随父中止）
+func (a *Agent) PromptContext(ctx context.Context, input any) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if a.isRunning() {
 		return errors.New("agent is already processing a prompt; use Steer or FollowUp to queue messages")
 	}
@@ -251,7 +388,7 @@ func (a *Agent) Prompt(input any) error {
 	default:
 		return errors.New("invalid prompt input")
 	}
-	return a.runWithLifecycle(func(ctx context.Context, emit func(AgentEvent) error) error {
+	return a.runWithLifecycleParent(ctx, func(ctx context.Context, emit func(AgentEvent) error) error {
 		return runLoop(messages, a.snapshot(), a.loopConfig(), emit, ctx)
 	})
 }
@@ -310,7 +447,36 @@ func (a *Agent) loopConfig() *loopConfig {
 	a.mu.Lock()
 	model := a.state.Model
 	thinkingLevel := a.state.ThinkingLevel
+	prepareHooks := make([]func(ctx context.Context, c *TurnContext) (*TurnUpdate, error), 0, len(a.prepareNextTurns))
+	for _, e := range a.prepareNextTurns {
+		prepareHooks = append(prepareHooks, e.fn)
+	}
+	stoppingHooks := make([]TurnStoppingHandler, 0, len(a.turnStopping))
+	for _, e := range a.turnStopping {
+		stoppingHooks = append(stoppingHooks, e.fn)
+	}
+	sigHooks := make([]func(Signal), 0, len(a.guardrailSigs))
+	for _, e := range a.guardrailSigs {
+		sigHooks = append(sigHooks, e.fn)
+	}
+	guardOpts := a.opts.Guardrails
 	a.mu.Unlock()
+
+	var resolvedGuard *GuardrailsOptions
+	if guardOpts != nil {
+		cp := *guardOpts
+		if len(sigHooks) > 0 {
+			cp.OnSignal = func(sig Signal) {
+				for _, fn := range sigHooks {
+					fn(sig)
+				}
+			}
+		} else {
+			cp.OnSignal = nil
+		}
+		resolvedGuard = &cp
+	}
+
 	return &loopConfig{
 		model:               model,
 		thinkingLevel:       thinkingLevel,
@@ -319,7 +485,9 @@ func (a *Agent) loopConfig() *loopConfig {
 		toolExecution:       a.opts.ToolExecution,
 		beforeToolCall:      a.opts.BeforeToolCall,
 		afterToolCall:       a.opts.AfterToolCall,
-		prepareNextTurn:     a.opts.PrepareNextTurn,
+		prepareNextTurns:    prepareHooks,
+		turnStopping:        stoppingHooks,
+		guardrails:          newGuardrailController(resolvedGuard, logging.OrDiscard(a.opts.Logger)),
 		beforeRequest:       a.opts.BeforeRequest,
 		getAPIKey:           a.opts.GetAPIKey,
 		logger:              logging.OrDiscard(a.opts.Logger),
@@ -332,12 +500,17 @@ func (a *Agent) loopConfig() *loopConfig {
 
 // runWithLifecycle 执行运行：设置中止上下文、发射事件、记录失败/中止
 func (a *Agent) runWithLifecycle(executor func(ctx context.Context, emit func(AgentEvent) error) error) error {
+	return a.runWithLifecycleParent(context.Background(), executor)
+}
+
+// runWithLifecycleParent 同 runWithLifecycle，父 ctx 取消传播到运行 ctx
+func (a *Agent) runWithLifecycleParent(parent context.Context, executor func(ctx context.Context, emit func(AgentEvent) error) error) error {
 	a.mu.Lock()
 	if a.activeRun != nil {
 		a.mu.Unlock()
 		return errors.New("agent is already processing")
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(parent)
 	run := &activeRun{cancel: cancel, done: make(chan struct{})}
 	a.activeRun = run
 	a.state.IsStreaming = true

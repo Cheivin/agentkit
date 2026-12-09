@@ -516,7 +516,7 @@ func TestAgentPrepareNextTurn(t *testing.T) {
 	a := NewAgent(AgentOptions{
 		Model: testModel(),
 		Tools: []*AgentTool{noopTool},
-		PrepareNextTurn: func(ctx *TurnContext) (*TurnUpdate, error) {
+		PrepareNextTurn: func(_ context.Context, c *TurnContext) (*TurnUpdate, error) {
 			return &TurnUpdate{Model: newModel}, nil
 		},
 		StreamFn: fakeStream(
@@ -1072,8 +1072,8 @@ func TestBeforeRequestHook(t *testing.T) {
 			turns = append(turns, turn)
 			return []*ai.Message{ai.NewUserTextMessage(reminder)}
 		},
-		PrepareNextTurn: func(ctx *TurnContext) (*TurnUpdate, error) {
-			nextTurnNew = append(nextTurnNew, ctx.NewMessages)
+		PrepareNextTurn: func(_ context.Context, c *TurnContext) (*TurnUpdate, error) {
+			nextTurnNew = append(nextTurnNew, c.NewMessages)
 			return nil, nil
 		},
 		StreamFn: fakeStream(

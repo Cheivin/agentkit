@@ -321,10 +321,13 @@ func ApplyModelHeaders(model *Model, opts *StreamOptions) map[string]string {
 
 // applySessionAffinityHeaders adds cache-affinity headers when the model opts
 // in (SessionAffinity non-empty) and a session ID is present. Mirrors Pi's
-// compat.sendSessionAffinityHeaders / sessionAffinityFormat:
+// compat.sendSessionAffinityHeaders / sessionAffinityFormat, widened by the
+// MianBa gateway's observed behavior: caches/粘路由的网关按各自命名识别会话
+// id，多发的头服务端忽略不认识的，因此 "openai" 档一次发全五个（实测口径）：
 //
 //	"openrouter": x-session-id
-//	"openai":     session_id, x-client-request-id, x-session-affinity
+//	"openai":     session_id, x-client-request-id, x-session-affinity,
+//	              x-session-id, x-opencode-session
 //	other:        x-client-request-id, x-session-affinity
 func applySessionAffinityHeaders(headers map[string]string, model *Model, opts *StreamOptions) {
 	if model == nil || opts == nil || model.SessionAffinity == "" || opts.SessionID == "" {
@@ -337,6 +340,8 @@ func applySessionAffinityHeaders(headers map[string]string, model *Model, opts *
 		headers["session_id"] = opts.SessionID
 		headers["x-client-request-id"] = opts.SessionID
 		headers["x-session-affinity"] = opts.SessionID
+		headers["x-session-id"] = opts.SessionID
+		headers["x-opencode-session"] = opts.SessionID
 	default:
 		headers["x-client-request-id"] = opts.SessionID
 		headers["x-session-affinity"] = opts.SessionID

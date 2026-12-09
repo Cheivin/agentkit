@@ -206,7 +206,34 @@ type TurnUpdate struct {
 	Context       *AgentContext
 	Model         *ai.Model
 	ThinkingLevel *string
+	// Messages 在本轮结束后、下一次采样前注入的消息（走标准消息事件与落盘，不占 steering 队列）
+	Messages []*ai.Message
 }
+
+// TurnStoppingContext describes the state when the agent is about to stop:
+// the model produced a reply with no further tool calls (or every tool result
+// asked to terminate).
+type TurnStoppingContext struct {
+	// Message 是最后一条助手消息
+	Message *ai.Message
+	// Context 是当前上下文快照
+	Context *AgentContext
+	// NewMessages 是本次运行新增的消息
+	NewMessages []*ai.Message
+}
+
+// TurnStoppingDecision 收尾决策；返回 nil 表示放行。
+type TurnStoppingDecision struct {
+	// Continue 为 true 表示否决停止，注入 Messages 后回到采样
+	Continue bool
+	// Messages 是否决时注入的消息；为空则直接重新采样
+	Messages []*ai.Message
+}
+
+// TurnStoppingHandler 在主模型回复用户之前做终检，按切片顺序依次调用。
+// 第一个返回 Continue 的 handler 生效（bail），其余不再调用。
+// Continue 且不注入消息会直接重新采样，宿主需自带熔断以防死循环。
+type TurnStoppingHandler func(ctx context.Context, c TurnStoppingContext) (*TurnStoppingDecision, error)
 
 // AgentListener receives agent events in subscription order. Returning an
 // error aborts the current run.
