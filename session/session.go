@@ -22,6 +22,7 @@ const (
 	EntryModelChange         = "model_change"
 	EntryCompaction          = "compaction"
 	EntryBranchSummary       = "branch_summary"
+	EntryBranch              = "branch"
 	EntryCustom              = "custom"
 	EntryCustomMessage       = "custom_message"
 	EntryLabel               = "label"
@@ -142,10 +143,14 @@ type Session struct {
 // on the FIRST message (user or assistant), so a session that is mid-run is
 // already locatable by other windows (switch/takeover) instead of living only
 // in the creating agent's memory.
+//
+// 消息所有权（契约）：入库前 Clone，消息归会话所有——落盘后宿主或适配器
+// 再改原消息不会让内存视图与磁盘分叉。
 func (s *Session) AppendMessage(msg *ai.Message) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if msg.Role == ai.RoleAssistant && msg.StopReason != "" {
+	stored := msg.Clone()
+	if stored.Role == ai.RoleAssistant && stored.StopReason != "" {
 		s.HasAssistant = true
 	}
 	entry := &SessionEntry{
@@ -153,7 +158,7 @@ func (s *Session) AppendMessage(msg *ai.Message) error {
 		ParentID:  s.LeafID,
 		Timestamp: time.Now().UnixMilli(),
 		Type:      EntryMessage,
-		Message:   msg,
+		Message:   stored,
 	}
 	return s.appendEntryLocked(entry)
 }
@@ -175,11 +180,15 @@ func (s *Session) appendEntryLocked(entry *SessionEntry) error {
 	if s.idIndex == nil {
 		s.idIndex = make(map[string]*SessionEntry)
 	}
+	// 索引先登记再落盘：任一步失败都回滚索引，避免留下指向未持久化条目的
+	// 幻影（后续 leaf 路径遍历会读到磁盘上不存在的 entry）
 	s.idIndex[entry.ID] = entry
 	if err := s.ensureFileLocked(); err != nil {
+		delete(s.idIndex, entry.ID)
 		return err
 	}
 	if err := appendJSONLLine(s.FilePath, entry); err != nil {
+		delete(s.idIndex, entry.ID)
 		return err
 	}
 	s.Entries = append(s.Entries, entry)
@@ -217,10 +226,24 @@ func (s *Session) ensureFileLocked() error {
 }
 
 // Branch moves the active leaf to the entry with the given id; subsequent
-// appends fork from there.
+// appends fork from there. 分支选择同时落盘为 branch entry：崩溃或重启后
+// 重载把 leaf 恢复到分支点，而不是回退到文件末条。branch entry 是控制类
+// 条目——不参与 ContextEntries 的上下文路径（重载时也不作为 leaf 呈现）。
+// 落盘失败只影响重载后的分支位置，内存内的分支仍然生效，失败经管理器日志记录。
 func (s *Session) Branch(entryID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	entry := &SessionEntry{
+		ID:        newEntryID(),
+		ParentID:  s.LeafID,
+		Timestamp: time.Now().UnixMilli(),
+		Type:      EntryBranch,
+		TargetID:  entryID,
+	}
+	if err := s.appendEntryLocked(entry); err != nil && s.manager != nil {
+		s.manager.logger.Warn("session branch persist failed",
+			"session", s.Header.ID, "target", entryID, "err", err)
+	}
 	s.LeafID = entryID
 }
 

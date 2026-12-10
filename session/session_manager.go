@@ -185,7 +185,13 @@ func (m *SessionManager) LoadSession(path string) (*Session, error) {
 		}
 		s.Entries = append(s.Entries, &entry)
 		s.idIndex[entry.ID] = &entry
-		s.LeafID = entry.ID
+		if entry.Type == EntryBranch && entry.TargetID != "" {
+			// 分支选择落盘（branch entry）：重载把 leaf 恢复到分支点，而不是
+			// 顺序回退到文件末条。branch 条目本身不作为 leaf 呈现。
+			s.LeafID = entry.TargetID
+		} else {
+			s.LeafID = entry.ID
+		}
 		if entry.Message != nil && entry.Message.Role == "assistant" {
 			s.HasAssistant = true
 		}

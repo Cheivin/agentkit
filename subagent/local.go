@@ -9,9 +9,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Cheivin/agentkit/logging"
 	"github.com/Cheivin/agentkit/loop/agent"
 	"github.com/Cheivin/agentkit/loop/ai"
-	"github.com/Cheivin/agentkit/logging"
 )
 
 // DefaultTimeout 单次委托上限；超时子 run 被中止，已产出内容作为部分结果返回
@@ -255,7 +255,13 @@ func (l *Local) parentContext(ctx context.Context, req Request, mode ContextMode
 		if len(msgs) == 0 {
 			return nil
 		}
-		return append(append([]*ai.Message{}, msgs...), ai.NewUserTextMessage(
+		// fork 上下文逐条 Clone（P1-10）：子 agent 拿到的是父转录的独立快照，
+		// 改动不会穿透回父会话；父子消息所有权由此隔离
+		out := make([]*ai.Message, 0, len(msgs)+1)
+		for _, m := range msgs {
+			out = append(out, m.Clone())
+		}
+		return append(out, ai.NewUserTextMessage(
 			"The transcript above is the parent conversation for background only. Execute the task in the next message.",
 		))
 	}

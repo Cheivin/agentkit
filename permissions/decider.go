@@ -80,7 +80,8 @@ func NewDecider(policy *Policy, cwd string, ask AskHandler, loggers ...*slog.Log
 }
 
 // SetPolicy swaps the policy in place (e.g. after reloading permission.json).
-// In-flight checks finish against the old policy; new checks use the new one.
+// Decide 在入口取一次策略快照：单次判定内自洽；跨判定可能混用新旧策略，
+// 需要严格一致语义的宿主应在判定间隙完成热换。
 func (d *Decider) SetPolicy(policy *Policy) {
 	if policy == nil {
 		policy = &Policy{}
@@ -135,33 +136,46 @@ func (d *Decider) SetApprover(a Approver) {
 }
 
 // Decide returns the decision for a tool call plus a human-readable reason.
+// 策略在入口取一次快照：判定期间 SetPolicy 热换不影响本次判定的自洽。
 func (d *Decider) Decide(ctx CheckContext) (Decision, string) {
+	p := d.policy()
 	// Bash commands are matched against the bash rule set (and the
 	// built-in high-risk library).
 	if ctx.ToolName == "bash" {
-		return d.decideBash(commandArg(ctx.Args))
+		return d.decideBash(p, commandArg(ctx.Args))
 	}
 
 	// Path guard: read/write/edit-family tools targeting outside cwd.
-	if d := d.decidePathGuard(ctx); d != Allow {
-		return d, "target outside working directory"
+	if dd := d.decidePathGuard(p, ctx); dd != Allow {
+		return dd, "target outside working directory"
 	}
 
-	// Tool rules by name (path-scoped rules match the target path). Only a
+	// Tool rules by name. Path-scoped rules ("write:/home/alice/project/*")
+	// match the RESOLVED target path — the same resolution the path guard
+	// and the executor apply — so raw relative input or ".." traversal
+	// cannot dodge a deny rule that matches the real location. Only a
 	// matched rule decides here; an unmatched pass-through falls to the
 	// default-policy fallback below.
-	if d, reason, matched := d.decideTool(ctx.ToolName, pathArg(ctx.Args)); matched {
-		return d, reason
+	target := pathArg(ctx.Args)
+	if target != "" {
+		resolved, err := resolvePath(d.cwdSnapshot(), target)
+		if err != nil {
+			return Deny, "invalid target path"
+		}
+		target = resolved
+	}
+	if dd, reason, matched := d.decideTool(p, ctx.ToolName, target); matched {
+		return dd, reason
 	}
 
 	// No rule hit: the tools fallback from the default policy decides
 	// (empty means allow, so policy files without the setting are
 	// unaffected).
-	return defaultDecision(d.policy().DefaultPolicy.Tools), ""
+	return defaultDecision(p.DefaultPolicy.Tools), ""
 }
 
 // decideBash evaluates a normalized shell command.
-func (d *Decider) decideBash(cmd string) (Decision, string) {
+func (d *Decider) decideBash(p *Policy, cmd string) (Decision, string) {
 	cmd = normalizeCommand(cmd)
 	if cmd == "" {
 		return Deny, "empty command"
@@ -178,7 +192,7 @@ func (d *Decider) decideBash(cmd string) (Decision, string) {
 			}
 			// Soft builtins may be overridden by an explicit user rule on
 			// the whole command (checked next).
-			return d.applySoftBuiltin(cmd, r.pattern)
+			return d.applySoftBuiltin(p, cmd, r.pattern)
 		}
 	}
 
@@ -189,7 +203,7 @@ func (d *Decider) decideBash(cmd string) (Decision, string) {
 	}
 
 	// Whole-command user rules keep their pattern semantics.
-	if dd, rule := matchBashRules(d.policy().Bash, cmd); dd != "" {
+	if dd, rule := matchBashRules(p.Bash, cmd); dd != "" {
 		return dd, "bash rule: " + rule
 	}
 
@@ -201,9 +215,9 @@ func (d *Decider) decideBash(cmd string) (Decision, string) {
 		strictest := Allow
 		reason := ""
 		for _, seg := range segments {
-			d, why := d.evaluateSegment(seg, 0)
-			if moreRestrictive(d, strictest) {
-				strictest = d
+			dd, why := d.evaluateSegment(p, seg, 0)
+			if moreRestrictive(dd, strictest) {
+				strictest = dd
 				reason = why
 			}
 			if strictest == Deny {
@@ -212,19 +226,19 @@ func (d *Decider) decideBash(cmd string) (Decision, string) {
 		}
 		return strictest, reason
 	}
-	return d.evaluateSegment(cmd, 0)
+	return d.evaluateSegment(p, cmd, 0)
 }
 
 // applySoftBuiltin denies a whole-command soft builtin match unless a
 // global-tier user rule allows the command; project-tier rules may only
 // tighten a global rule, never the built-in deny baseline itself.
-func (d *Decider) applySoftBuiltin(cmd, pattern string) (Decision, string) {
-	gDec, gPat := matchBashRules(bashRulesOfTier(d.policy().Bash, tierGlobal), cmd)
+func (d *Decider) applySoftBuiltin(p *Policy, cmd, pattern string) (Decision, string) {
+	gDec, gPat := matchBashRules(bashRulesOfTier(p.Bash, tierGlobal), cmd)
 	if gDec == "" {
 		// 项目层规则不得放宽软内建基线
 		return Deny, "high-risk command: " + pattern
 	}
-	if pDec, pPat := matchBashRules(bashRulesOfTier(d.policy().Bash, tierProject), cmd); pDec != "" && moreRestrictive(pDec, gDec) {
+	if pDec, pPat := matchBashRules(bashRulesOfTier(p.Bash, tierProject), cmd); pDec != "" && moreRestrictive(pDec, gDec) {
 		return pDec, "bash rule: " + pPat
 	}
 	return gDec, "bash rule: " + gPat
@@ -247,7 +261,7 @@ func bashRulesOfTier(rules []BashRule, tier int) []BashRule {
 
 // evaluateSegment applies the rule chain to one command segment, unwrapping
 // shell wrappers (sh -c, eval, …) recursively up to a depth limit.
-func (d *Decider) evaluateSegment(cmd string, depth int) (Decision, string) {
+func (d *Decider) evaluateSegment(p *Policy, cmd string, depth int) (Decision, string) {
 	if depth >= 4 {
 		return Deny, "shell wrapper nesting too deep"
 	}
@@ -258,12 +272,12 @@ func (d *Decider) evaluateSegment(cmd string, depth int) (Decision, string) {
 	}
 	// Unwrap shell wrappers so sh -c "rm -rf /" is checked as rm -rf /.
 	if inner, ok := unwrapShell(cmd); ok {
-		return d.evaluateSegment(normalizeCommand(inner), depth+1)
+		return d.evaluateSegment(p, normalizeCommand(inner), depth+1)
 	}
 
 	// 剥离前缀执行器：env/nohup/timeout 等包装下的命令继续走完整判定链
 	if inner, ok := unwrapPrefixRunner(cmd); ok {
-		return d.evaluateSegment(normalizeCommand(inner), depth+1)
+		return d.evaluateSegment(p, normalizeCommand(inner), depth+1)
 	}
 
 	// Hard-deny builtins can never be overridden.
@@ -276,7 +290,7 @@ func (d *Decider) evaluateSegment(cmd string, depth int) (Decision, string) {
 	// User rules, most specific first. A match wins regardless of the
 	// built-in soft rules, so the user can explicitly allow e.g. a
 	// specific curl|sh command.
-	if dd, rule := matchBashRules(d.policy().Bash, cmd); dd != "" {
+	if dd, rule := matchBashRules(p.Bash, cmd); dd != "" {
 		return dd, "bash rule: " + rule
 	}
 
@@ -294,7 +308,7 @@ func (d *Decider) evaluateSegment(cmd string, depth int) (Decision, string) {
 		return Ask, "recursive delete in home directory"
 	}
 
-	return defaultDecision(d.policy().DefaultPolicy.Bash), ""
+	return defaultDecision(p.DefaultPolicy.Bash), ""
 }
 
 // moreRestrictive orders decisions: deny is strictest, then ask, then
@@ -346,19 +360,21 @@ func matchBashRules(rules []BashRule, cmd string) (Decision, string) {
 }
 
 // decideTool checks tool-name rules. Path-scoped tool rules
-// ("write:/home/alice/project/*") match the tool's target path, not the
-// session cwd. The bool result tells a matched rule from a pass-through,
-// so the caller can fall back to the default policy only on the latter.
-func (d *Decider) decideTool(toolName string, targetPath string) (Decision, string, bool) {
-	if d.policy().Tools == nil {
+// ("write:/home/alice/project/*") match the tool's RESOLVED target path
+// (the caller resolves it against the session cwd, same as the path guard),
+// not the session cwd and not the raw argument string. The bool result
+// tells a matched rule from a pass-through, so the caller can fall back to
+// the default policy only on the latter.
+func (d *Decider) decideTool(p *Policy, toolName string, targetPath string) (Decision, string, bool) {
+	if p.Tools == nil {
 		return Allow, "", false
 	}
-	if v, ok := d.policy().Tools[toolName]; ok {
+	if v, ok := p.Tools[toolName]; ok {
 		return Decision(v), "tool rule: " + toolName, true
 	}
 	// Deterministic ordering: keys sorted so identical matches are stable.
-	keys := make([]string, 0, len(d.policy().Tools))
-	for k := range d.policy().Tools {
+	keys := make([]string, 0, len(p.Tools))
+	for k := range p.Tools {
 		if idx := strings.IndexByte(k, ':'); idx > 0 && k[:idx] == toolName {
 			keys = append(keys, k)
 		}
@@ -367,7 +383,7 @@ func (d *Decider) decideTool(toolName string, targetPath string) (Decision, stri
 	for _, k := range keys {
 		idx := strings.IndexByte(k, ':')
 		if targetPath != "" && MatchPattern(k[idx+1:], targetPath) {
-			return Decision(d.policy().Tools[k]), "tool rule: " + k, true
+			return Decision(p.Tools[k]), "tool rule: " + k, true
 		}
 	}
 	return Allow, "", false
@@ -376,8 +392,8 @@ func (d *Decider) decideTool(toolName string, targetPath string) (Decision, stri
 // decidePathGuard applies the external-directory guard for path tools.
 // 无人值守策略（UnattendedPolicy）可带 allowlist： uploads 暂存区这类
 // 指定目录在 deny 之下仍可访问（远端任务下发的文件落在这里）。
-func (d *Decider) decidePathGuard(ctx CheckContext) Decision {
-	if d.policy().Special.ExternalDirectory == "" {
+func (d *Decider) decidePathGuard(p *Policy, ctx CheckContext) Decision {
+	if p.Special.ExternalDirectory == "" {
 		return Allow
 	}
 	if !pathTool(ctx.ToolName) {
@@ -396,11 +412,11 @@ func (d *Decider) decidePathGuard(ctx CheckContext) Decision {
 	if withinDir(cwd, abs) {
 		return Allow
 	}
-	decision := Decision(d.policy().Special.ExternalDirectory)
+	decision := Decision(p.Special.ExternalDirectory)
 	if decision != Deny {
 		return decision
 	}
-	for _, dir := range d.policy().UnattendedAllowDirs {
+	for _, dir := range p.UnattendedAllowDirs {
 		if withinDir(dir, abs) {
 			return Allow
 		}
@@ -465,8 +481,9 @@ func defaultDecision(v string) Decision {
 }
 
 // resolveAsk handles an "ask" decision via the AskHandler. Without a
-// handler (headless) the call is denied.
-func (d *Decider) resolveAsk(req AskRequest) (Decision, string) {
+// handler (headless) the call is denied. 第三个返回值表示用户选择了
+// "本次会话总是允许"，由调用方以含具体目标的缓存键记录（见 allowAlwaysKey）。
+func (d *Decider) resolveAsk(req AskRequest) (Decision, string, bool) {
 	d.mu.RLock()
 	ask := d.ask
 	d.mu.RUnlock()
@@ -480,27 +497,22 @@ func (d *Decider) resolveAsk(req AskRequest) (Decision, string) {
 			d.logger.Info("perm ask auto-denied (unattended)", "subject", askSubject(req), "reason", reason)
 		}
 		if allowed {
-			return Allow, ""
+			return Allow, "", false
 		}
-		return Deny, reason
+		return Deny, reason, false
 	}
 	d.logger.Info("perm ask waiting", "subject", askSubject(req))
 	resp, err := ask.Ask(req)
 	if err != nil {
 		d.logger.Warn("perm ask prompt failed", "subject", askSubject(req), "err", err)
-		return Deny, "permission prompt failed: " + err.Error()
+		return Deny, "permission prompt failed: " + err.Error(), false
 	}
 	if resp.Deny {
 		d.logger.Info("perm ask denied by user", "subject", askSubject(req))
-		return Deny, "denied by user"
-	}
-	if resp.AllowAlways {
-		d.mu.Lock()
-		d.allowedAlways[req.Reason] = true
-		d.mu.Unlock()
+		return Deny, "denied by user", false
 	}
 	d.logger.Info("perm ask allowed by user", "subject", askSubject(req), "always", resp.AllowAlways)
-	return Allow, ""
+	return Allow, "", resp.AllowAlways
 }
 
 // askSubject renders the checked command/tool for one log line, bounded so a
@@ -536,10 +548,24 @@ func (d *Decider) Check(ctx CheckContext) (allowed bool, reason string) {
 	return false, "unknown decision"
 }
 
+// allowAlwaysKey 生成 allow-always 缓存键。同一个判定原因可能覆盖多个具体
+// 目标（如"目标在工作目录之外"对应任意路径、"高风险命令"对应任意命令），
+// 键必须含具体命令/路径，否则对一个目标的放行会静默放行之后的所有目标。
+func (d *Decider) allowAlwaysKey(ctx CheckContext, why string) string {
+	if ctx.ToolName == "bash" {
+		return "bash|" + normalizeCommand(commandArg(ctx.Args)) + "|" + why
+	}
+	if p := pathArg(ctx.Args); p != "" {
+		return ctx.ToolName + "|" + p + "|" + why
+	}
+	return ctx.ToolName + "|" + why
+}
+
 func (d *Decider) resolveAskResult(ctx CheckContext, why string) (bool, string) {
-	// allow-always cache.
+	// allow-always cache（键含具体命令/路径，见 allowAlwaysKey）。
+	key := d.allowAlwaysKey(ctx, why)
 	d.mu.RLock()
-	always := d.allowedAlways[why]
+	always := d.allowedAlways[key]
 	d.mu.RUnlock()
 	if always {
 		return true, ""
@@ -552,8 +578,13 @@ func (d *Decider) resolveAskResult(ctx CheckContext, why string) (bool, string) 
 		req.Kind = "tool"
 		req.Path = pathArg(ctx.Args)
 	}
-	decision, reason := d.resolveAsk(req)
+	decision, reason, alwaysNew := d.resolveAsk(req)
 	if decision == Allow {
+		if alwaysNew {
+			d.mu.Lock()
+			d.allowedAlways[key] = true
+			d.mu.Unlock()
+		}
 		return true, ""
 	}
 	return false, reason

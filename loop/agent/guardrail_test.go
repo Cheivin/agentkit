@@ -177,10 +177,18 @@ func TestGuardrailsExemptsPollingSuffix(t *testing.T) {
 		Model: testModel(), Tools: []*AgentTool{poll},
 		Guardrails: &GuardrailsOptions{},
 		StreamFn: fakeStream(
-			func(int, *ai.Context) *ai.Message { return toolCallStop("c1", "job_get_result", map[string]any{"id": "1"}) },
-			func(int, *ai.Context) *ai.Message { return toolCallStop("c2", "job_get_result", map[string]any{"id": "1"}) },
-			func(int, *ai.Context) *ai.Message { return toolCallStop("c3", "job_get_result", map[string]any{"id": "1"}) },
-			func(int, *ai.Context) *ai.Message { return toolCallStop("c4", "job_get_result", map[string]any{"id": "1"}) },
+			func(int, *ai.Context) *ai.Message {
+				return toolCallStop("c1", "job_get_result", map[string]any{"id": "1"})
+			},
+			func(int, *ai.Context) *ai.Message {
+				return toolCallStop("c2", "job_get_result", map[string]any{"id": "1"})
+			},
+			func(int, *ai.Context) *ai.Message {
+				return toolCallStop("c3", "job_get_result", map[string]any{"id": "1"})
+			},
+			func(int, *ai.Context) *ai.Message {
+				return toolCallStop("c4", "job_get_result", map[string]any{"id": "1"})
+			},
 			func(int, *ai.Context) *ai.Message { return textStop("done") },
 		),
 	})
@@ -258,12 +266,24 @@ func TestGuardrailsHardStopBlocksIdenticalFailures(t *testing.T) {
 		Model: testModel(), Tools: []*AgentTool{flaky},
 		Guardrails: &GuardrailsOptions{HardStopEnabled: true},
 		StreamFn: fakeStream(
-			func(int, *ai.Context) *ai.Message { return toolCallWithText("c1", "flaky", map[string]any{"p": 1}, substantiveText) },
-			func(int, *ai.Context) *ai.Message { return toolCallWithText("c2", "flaky", map[string]any{"p": 1}, substantiveText) },
-			func(int, *ai.Context) *ai.Message { return toolCallWithText("c3", "flaky", map[string]any{"p": 1}, substantiveText) },
-			func(int, *ai.Context) *ai.Message { return toolCallWithText("c4", "flaky", map[string]any{"p": 1}, substantiveText) },
-			func(int, *ai.Context) *ai.Message { return toolCallWithText("c5", "flaky", map[string]any{"p": 1}, substantiveText) },
-			func(int, *ai.Context) *ai.Message { return toolCallWithText("c6", "flaky", map[string]any{"p": 1}, substantiveText) },
+			func(int, *ai.Context) *ai.Message {
+				return toolCallWithText("c1", "flaky", map[string]any{"p": 1}, substantiveText)
+			},
+			func(int, *ai.Context) *ai.Message {
+				return toolCallWithText("c2", "flaky", map[string]any{"p": 1}, substantiveText)
+			},
+			func(int, *ai.Context) *ai.Message {
+				return toolCallWithText("c3", "flaky", map[string]any{"p": 1}, substantiveText)
+			},
+			func(int, *ai.Context) *ai.Message {
+				return toolCallWithText("c4", "flaky", map[string]any{"p": 1}, substantiveText)
+			},
+			func(int, *ai.Context) *ai.Message {
+				return toolCallWithText("c5", "flaky", map[string]any{"p": 1}, substantiveText)
+			},
+			func(int, *ai.Context) *ai.Message {
+				return toolCallWithText("c6", "flaky", map[string]any{"p": 1}, substantiveText)
+			},
 			func(int, *ai.Context) *ai.Message { return textStop("stopped") },
 		),
 	})
@@ -328,7 +348,10 @@ func TestGuardrailsMaxTurnsHalts(t *testing.T) {
 			func(int, *ai.Context) *ai.Message { return toolCallStop("c1", "noop", map[string]any{}) },
 			func(int, *ai.Context) *ai.Message { return toolCallStop("c2", "noop", map[string]any{}) },
 			func(int, *ai.Context) *ai.Message { return toolCallStop("c3", "noop", map[string]any{}) },
-			func(int, *ai.Context) *ai.Message { t.Fatalf("no request may follow the max-turns halt"); return textStop("") },
+			func(int, *ai.Context) *ai.Message {
+				t.Fatalf("no request may follow the max-turns halt")
+				return textStop("")
+			},
 		),
 	})
 	a.Subscribe(rec.record)

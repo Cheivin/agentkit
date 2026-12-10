@@ -135,7 +135,10 @@ func stoppingEntries(handlers []TurnStoppingHandler) []*stoppingEntry {
 	return out
 }
 
-// State 返回 agent 状态的副本
+// State 返回 agent 状态的副本。切片容器是拷贝，但元素是**活引用**：
+// Messages / Tools 的元素与 StreamingMessage、Model 与内核共享，宿主直改
+// 元素内部字段（如 Content、Details）会绕过消息锁污染运行状态。读取消息
+// 内容走 Text() / Blocks() / Clone()；跨 goroutine 消费需自行快照。
 func (a *Agent) State() AgentState {
 	a.mu.Lock()
 	defer a.mu.Unlock()

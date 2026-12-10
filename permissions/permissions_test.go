@@ -304,12 +304,16 @@ func TestCheckAskFlow(t *testing.T) {
 	}
 	// Allow-always caches for the session.
 	d3 := NewDecider(policyFrom(t, `{"bash": [{"pattern": "git push *", "decision": "ask"}]}`), "/tmp/proj",
-		&fakeAsk{responses: []AskResponse{{AllowAlways: true}}})
+		&fakeAsk{responses: []AskResponse{{AllowAlways: true}, {AllowAlways: true}}})
 	if allowed, _ := d3.Check(CheckContext{ToolName: "bash", Args: map[string]any{"command": "git push a"}}); !allowed {
 		t.Error("first ask allow-always should pass")
 	}
+	// P2-2：allow-always 按具体命令缓存——不同命令必须再次询问，同命令命中缓存
 	if allowed, _ := d3.Check(CheckContext{ToolName: "bash", Args: map[string]any{"command": "git push b"}}); !allowed {
-		t.Error("second call should hit the allow-always cache")
+		t.Error("different command must be asked again (cache key includes the subject)")
+	}
+	if allowed, _ := d3.Check(CheckContext{ToolName: "bash", Args: map[string]any{"command": "git push b"}}); !allowed {
+		t.Error("same command should hit the allow-always cache")
 	}
 }
 

@@ -58,6 +58,11 @@ func classifyCommand(cmd string) (verb, arg string) {
 
 // classifyRisk determines the risk level of a command.
 func classifyRisk(cmd string) RiskLevel {
+	return escalateRisk(cmd, classifyRiskBase(cmd))
+}
+
+// classifyRiskBase 按首动词给命令定级（不含重定向 / -exec 升级）。
+func classifyRiskBase(cmd string) RiskLevel {
 	verb, arg := classifyCommand(cmd)
 	switch verb {
 	case "ls", "cat", "head", "tail", "grep", "find", "wc", "pwd", "which",
@@ -142,4 +147,23 @@ func classifyRisk(cmd string) RiskLevel {
 		return RiskSystem
 	}
 	return RiskUnknown
+}
+
+// escalateRisk 在基础分级上做只升级不降级的补强：读类动词携带 -exec / -ok
+// 时实际执行任意命令（→ system），携带重定向时实际写文件（→ projectLocal）。
+// 这是能力边界的低成本补强，不是完整的 Shell 语义分析；Unknown 本就按最高
+// 风险处理、Network 高于 system，都不动。
+func escalateRisk(cmd string, level RiskLevel) RiskLevel {
+	for _, f := range strings.Fields(cmd) {
+		switch f {
+		case "-exec", "-execdir", "-ok", "-okdir":
+			if level == RiskReadOnly || level == RiskProjectLocal {
+				return RiskSystem
+			}
+		}
+	}
+	if strings.Contains(cmd, ">") && level == RiskReadOnly {
+		return RiskProjectLocal
+	}
+	return level
 }

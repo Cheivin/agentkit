@@ -276,15 +276,23 @@ func executeToolBatch(current *AgentContext, assistant *ai.Message, calls []ai.C
 func haltToolCalls(calls []ai.ContentBlock, emit func(AgentEvent) error, reason string, terminate bool) toolBatch {
 	var messages []*ai.Message
 	for _, call := range calls {
-		_ = emit(AgentEvent{Type: EventToolExecutionStart, ToolCallID: call.ToolCallID, ToolName: call.ToolName, Args: call.Arguments})
+		// 事件发射失败（含宿主落盘）必须中止并上抛，与正常执行路径同一口径：
+		// 吞掉错误会让内存历史与 JSONL 分歧，重启后这些 tool_call 变孤儿
+		if err := emit(AgentEvent{Type: EventToolExecutionStart, ToolCallID: call.ToolCallID, ToolName: call.ToolName, Args: call.Arguments}); err != nil {
+			return toolBatch{messages: messages, terminate: true, err: err}
+		}
 		f := finalizedToolCall{
 			toolCall: call,
 			result:   &AgentToolResult{Content: []ai.ContentBlock{ai.TextBlock(reason)}},
 			isError:  true,
 		}
-		_ = emitToolExecutionEnd(f, emit)
+		if err := emitToolExecutionEnd(f, emit); err != nil {
+			return toolBatch{messages: messages, terminate: true, err: err}
+		}
 		tr := toolResultMessage(f)
-		_ = emitMessagePair(emit, tr)
+		if err := emitMessagePair(emit, tr); err != nil {
+			return toolBatch{messages: messages, terminate: true, err: err}
+		}
 		messages = append(messages, tr)
 	}
 	return toolBatch{messages: messages, terminate: terminate}
@@ -444,7 +452,9 @@ func executeToolCallsSequential(current *AgentContext, assistant *ai.Message, ca
 		// remaining tools (mirroring the parallel batch interrupt).
 		if config.steeringAvailable != nil && config.steeringAvailable() {
 			f := skippedToolResult(call, "a new user message arrived")
-			_ = emitToolExecutionEnd(f, emit)
+			if err := emitToolExecutionEnd(f, emit); err != nil {
+				return toolBatch{messages: messages, terminate: true, err: err}
+			}
 			finalized = append(finalized, f)
 			tr := toolResultMessage(f)
 			if err := emitMessagePair(emit, tr); err != nil {
@@ -476,6 +486,21 @@ func executeToolCallsSequential(current *AgentContext, assistant *ai.Message, ca
 const steeringPollInterval = 10 * time.Millisecond
 
 func executeToolCallsParallel(current *AgentContext, assistant *ai.Message, calls []ai.ContentBlock, config *loopConfig, emit func(AgentEvent) error, ctx context.Context) toolBatch {
+	// safeEmit 把 listener 调用串行化并捕获首个错误：worker goroutine 与批末
+	// 装配共用它，宿主监听器始终被串行回调（与顺序模式一致），首个错误后短路，
+	// 批收尾时统一中止运行——并行路径不再把持久化失败吞成普通工具错误
+	var emitMu sync.Mutex
+	var emitErr error
+	safeEmit := func(ev AgentEvent) error {
+		emitMu.Lock()
+		defer emitMu.Unlock()
+		if emitErr != nil {
+			return emitErr
+		}
+		emitErr = emit(ev)
+		return emitErr
+	}
+
 	// Preflight sequentially (validation + beforeToolCall), then run the
 	// allowed tools concurrently; report results in source order.
 	type entry struct {
@@ -485,7 +510,7 @@ func executeToolCallsParallel(current *AgentContext, assistant *ai.Message, call
 	}
 	entries := make([]entry, 0, len(calls))
 	for _, call := range calls {
-		if err := emit(AgentEvent{Type: EventToolExecutionStart, ToolCallID: call.ToolCallID, ToolName: call.ToolName, Args: call.Arguments}); err != nil {
+		if err := safeEmit(AgentEvent{Type: EventToolExecutionStart, ToolCallID: call.ToolCallID, ToolName: call.ToolName, Args: call.Arguments}); err != nil {
 			return toolBatch{terminate: true, err: err}
 		}
 		prepared, immediate, err := prepareToolCall(current, assistant, call, config, ctx)
@@ -493,7 +518,7 @@ func executeToolCallsParallel(current *AgentContext, assistant *ai.Message, call
 			return toolBatch{terminate: true, err: err}
 		}
 		if immediate != nil {
-			if err := emitToolExecutionEnd(*immediate, emit); err != nil {
+			if err := emitToolExecutionEnd(*immediate, safeEmit); err != nil {
 				return toolBatch{terminate: true, err: err}
 			}
 			f := *immediate
@@ -501,7 +526,7 @@ func executeToolCallsParallel(current *AgentContext, assistant *ai.Message, call
 			continue
 		}
 		entries = append(entries, entry{call: call, finalize: func(toolCtx context.Context) (finalizedToolCall, error) {
-			return runPreparedToolCall(current, assistant, prepared, config, emit, toolCtx)
+			return runPreparedToolCall(current, assistant, prepared, config, safeEmit, toolCtx)
 		}})
 	}
 
@@ -551,7 +576,8 @@ func executeToolCallsParallel(current *AgentContext, assistant *ai.Message, call
 			ok, reason := tryStart(i)
 			if !ok {
 				f := skippedToolResult(e.call, reason)
-				_ = emitToolExecutionEnd(f, emit)
+				// skipped 也走 safeEmit：发射失败进批收尾的统一错误路径
+				_ = emitToolExecutionEnd(f, safeEmit)
 				finish(i, f)
 				return
 			}
@@ -597,6 +623,12 @@ waitLoop:
 		}
 	}
 
+	// 并行批的持久化错误在批收尾时统一中止：worker 与 skipped 分支的发射
+	// 失败已被 safeEmit 记录，这里不再把结果当干净成功装配进历史
+	if emitErr != nil {
+		return toolBatch{terminate: true, err: emitErr}
+	}
+
 	// Tools that were still running (or never admitted) when the batch was
 	// interrupted are reported to the model as interrupted or skipped, so it
 	// knows exactly what ran and what did not.
@@ -616,6 +648,9 @@ waitLoop:
 
 	var messages []*ai.Message
 	var finalized []finalizedToolCall
+	// 已知取舍（P1-4）：并行批的结果在整批收尾后才逐条发射落盘——批中途崩溃
+	// 会丢掉全部已完成但未发射的结果，放大孤儿窗口。逐个完成逐个发射需要
+	// “源序缓冲 + 护栏主协程观测”的重排，改动面大，暂以文档声明该窗口。
 	for i, f := range results {
 		// 护栏在主协程按源序观测实际执行的工具，避免并发 goroutine 竞争控制器状态，
 		// 也避免把被拦截/中断的调用重复计入空转
@@ -624,7 +659,7 @@ waitLoop:
 		}
 		finalized = append(finalized, f)
 		tr := toolResultMessage(f)
-		if err := emitMessagePair(emit, tr); err != nil {
+		if err := emitMessagePair(safeEmit, tr); err != nil {
 			return toolBatch{messages: messages, terminate: true, err: err}
 		}
 		messages = append(messages, tr)
@@ -877,7 +912,10 @@ func executePreparedToolCall(prepared *preparedToolCall, emit func(AgentEvent) e
 func failTruncatedToolCalls(calls []ai.ContentBlock, emit func(AgentEvent) error) toolBatch {
 	var messages []*ai.Message
 	for _, call := range calls {
-		_ = emit(AgentEvent{Type: EventToolExecutionStart, ToolCallID: call.ToolCallID, ToolName: call.ToolName, Args: call.Arguments})
+		// 事件发射失败（含宿主落盘）必须中止并上抛，与正常执行路径同一口径
+		if err := emit(AgentEvent{Type: EventToolExecutionStart, ToolCallID: call.ToolCallID, ToolName: call.ToolName, Args: call.Arguments}); err != nil {
+			return toolBatch{messages: messages, terminate: true, err: err}
+		}
 		f := finalizedToolCall{
 			toolCall: call,
 			result: &AgentToolResult{Content: []ai.ContentBlock{ai.TextBlock(
@@ -885,9 +923,13 @@ func failTruncatedToolCalls(calls []ai.ContentBlock, emit func(AgentEvent) error
 			},
 			isError: true,
 		}
-		_ = emitToolExecutionEnd(f, emit)
+		if err := emitToolExecutionEnd(f, emit); err != nil {
+			return toolBatch{messages: messages, terminate: true, err: err}
+		}
 		tr := toolResultMessage(f)
-		_ = emitMessagePair(emit, tr)
+		if err := emitMessagePair(emit, tr); err != nil {
+			return toolBatch{messages: messages, terminate: true, err: err}
+		}
 		messages = append(messages, tr)
 	}
 	return toolBatch{messages: messages}

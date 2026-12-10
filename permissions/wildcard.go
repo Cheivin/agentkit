@@ -15,7 +15,15 @@ func MatchPattern(patternStr, s string) bool {
 
 // normalizeCommand strips leading/trailing whitespace, collapses runs of
 // whitespace, and normalizes newlines so rule patterns see a single-line
-// command.
+// command. 换行被改写成命令分隔符：`echo hi\nrm -rf /` 折叠成单行后会伪装成
+// 只读 echo 的参数，按分段符切开才能让后半段独立过完整判定链。
+// 尾部换行产生的悬挂分隔符会被去掉。
 func normalizeCommand(cmd string) string {
-	return strings.Join(strings.Fields(cmd), " ")
+	if strings.ContainsAny(cmd, "\n\r") {
+		cmd = strings.ReplaceAll(cmd, "\r\n", "\n")
+		cmd = strings.ReplaceAll(cmd, "\r", "\n")
+		cmd = strings.ReplaceAll(cmd, "\n", " ; ")
+	}
+	out := strings.Join(strings.Fields(cmd), " ")
+	return strings.Trim(out, " ;")
 }

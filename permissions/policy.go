@@ -303,6 +303,12 @@ func DefaultPaths(agentDir, projectDir string) []string {
 // with explicit exceptions for the given absolute directory prefixes (e.g. a
 // host-managed file staging area). The base policy is deep-copied; the
 // caller's policy is never mutated.
+//
+// 能力边界（必须知晓）：路径拦截只约束 read/write/edit/grep/find/ls 这些
+// 路径参数型工具。code 工具执行的是完整脚本，不受路径拦截的完整约束——
+// 脚本本体可以读写任意路径（其 fd3 回调的宿主工具仍每次过权限，但脚本
+// 直接 IO 不经过）。无人值守的强隔离场景，宿主必须禁用 code（Tools 规则
+// `code: deny`）或引入 Sandbox，权限层不承诺挡住它。
 func UnattendedPolicy(base *Policy, allowExternalDirs ...string) *Policy {
 	if base == nil {
 		base = &Policy{}

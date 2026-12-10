@@ -28,6 +28,10 @@ type CodeCaller func(name string, args map[string]any) (output string, isError b
 // tools module (named after the host's EnvPrefix, e.g. APP → app_tools). Each script-side call is routed back to the host over
 // fd3 (JSON-RPC), where it goes through the permission policy and the real
 // tool implementation. The caller is taken from ops.CodeCaller (per-session).
+//
+// 能力边界：脚本本体具有完整执行能力——它对文件系统的直接 IO 不经过权限
+// 层，只有经 fd3 回调的宿主工具才逐次过权限。把 code 当作被路径拦截完整
+// 约束的工具是错误假设；无人值守的强隔离场景需宿主禁用 code 或引入 Sandbox。
 func CodeTool(ops *Operations) *agent.AgentTool {
 	module := codeModuleName(ops.EnvPrefix)
 	return &agent.AgentTool{

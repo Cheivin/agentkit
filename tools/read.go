@@ -39,9 +39,16 @@ func ReadTool(ops *Operations) *agent.AgentTool {
 				offset = 1
 			}
 
-			data, err := ops.ReadFile(path)
-			if err != nil {
-				return ToolError(fmt.Sprintf("read: %v", err)), nil
+			// 与 write/edit 持同一把同路径锁：os.WriteFile 非原子，无锁并发
+			// 读可能读到半截文件
+			var data []byte
+			var readErr error
+			_ = ops.withPathLock(path, func() error {
+				data, readErr = ops.ReadFile(path)
+				return nil
+			})
+			if readErr != nil {
+				return ToolError(fmt.Sprintf("read: %v", readErr)), nil
 			}
 
 			// Image files are returned as image content blocks.

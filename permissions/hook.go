@@ -7,7 +7,8 @@ import "github.com/Cheivin/agentkit/loop/agent"
 //
 //	agent.NewAgent(agent.AgentOptions{BeforeToolCall: decider.BeforeToolCall, ...})
 func (d *Decider) BeforeToolCall(ctx agent.BeforeToolCallContext) (*agent.BeforeToolCallResult, error) {
-	allowed, reason := d.Check(CheckContext{ToolName: ctx.ToolCall.ToolName, Args: ctx.Args, Cwd: d.cwd})
+	// cwd 走快照：与 SetCwd 互斥，避免并发切换会话时的数据竞争
+	allowed, reason := d.Check(CheckContext{ToolName: ctx.ToolCall.ToolName, Args: ctx.Args, Cwd: d.cwdSnapshot()})
 	if allowed {
 		return nil, nil
 	}

@@ -79,6 +79,10 @@ type AgentTool struct {
 
 	// Execute runs the tool. Returning an error encodes it as an error tool
 	// result; the error message becomes the result content.
+	//
+	// ctx 义务（契约）：工具必须响应 ctx 取消——批次中断（steering / Abort）
+	// 依赖工具在检查点退出；完全不读 ctx 的工具会让整批无限期等待（内核
+	// 只在工具退出后才收尾，不强制杀进程）。
 	Execute func(toolCallID string, params map[string]any, ctx context.Context,
 		onUpdate AgentToolUpdateCallback) (*AgentToolResult, error)
 
@@ -237,6 +241,10 @@ type TurnStoppingHandler func(ctx context.Context, c TurnStoppingContext) (*Turn
 
 // AgentListener receives agent events in subscription order. Returning an
 // error aborts the current run.
+//
+// 调用契约：内核保证串行调用——即使工具批次并行执行，事件也经串行化包装
+// 回调，宿主无需自行加锁；返回错误将中止本次运行（持久化失败必须中止，
+// 不能当干净成功收尾）。并行批的持久化错误在批收尾时统一上抛。
 type AgentListener func(ev AgentEvent) error
 
 // PendingQueue is the steering/follow-up message queue. It is safe for

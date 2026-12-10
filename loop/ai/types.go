@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -306,7 +307,65 @@ func (m *Message) Clone() *Message {
 	c.AddedToolNames = append([]string(nil), m.AddedToolNames...)
 	c.Content = make([]ContentBlock, len(m.Content))
 	copy(c.Content, m.Content)
+	// 消息所有权：容器必须真正脱离原消息。Arguments / Data 与 Details 共享
+	// 引用时，宿主改动克隆结果会污染原消息（Clone 注释承诺深拷贝）。
+	for i := range c.Content {
+		b := &c.Content[i]
+		if b.Arguments != nil {
+			b.Arguments = clonePlainMap(b.Arguments)
+		}
+		if b.Data != nil {
+			b.Data = append([]byte(nil), b.Data...)
+		}
+	}
+	c.Details = deepCopyValue(m.Details)
 	return c
+}
+
+// clonePlainMap 顶层拷贝参数表：工具参数的值几乎全是标量，顶层脱离即可
+// 阻止"改克隆的键值对影响原消息"；嵌套容器按 deepCopyValue 语义仍共享。
+func clonePlainMap(args map[string]any) map[string]any {
+	out := make(map[string]any, len(args))
+	for k, v := range args {
+		out[k] = deepCopyValue(v)
+	}
+	return out
+}
+
+// deepCopyValue 递归拷贝 map / slice 容器并保持具体类型；标量不可变，直接
+// 共享。无法拷贝的值（结构体指针、函数等）也按原引用返回——JSON 编码的
+// 持久层不受影响，宿主侧避免深改这类 Details 即可。
+func deepCopyValue(v any) any {
+	if v == nil {
+		return nil
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Map:
+		out := reflect.MakeMapWithSize(rv.Type(), rv.Len())
+		iter := rv.MapRange()
+		for iter.Next() {
+			// nil 值不能经 reflect.ValueOf 装回（invalid Value 会删键），显式置零值
+			if cv := deepCopyValue(iter.Value().Interface()); cv != nil {
+				out.SetMapIndex(iter.Key(), reflect.ValueOf(cv))
+			} else {
+				out.SetMapIndex(iter.Key(), reflect.Zero(rv.Type().Elem()))
+			}
+		}
+		return out.Interface()
+	case reflect.Slice:
+		out := reflect.MakeSlice(rv.Type(), rv.Len(), rv.Cap())
+		for i := 0; i < rv.Len(); i++ {
+			if cv := deepCopyValue(rv.Index(i).Interface()); cv != nil {
+				out.Index(i).Set(reflect.ValueOf(cv))
+			} else {
+				out.Index(i).Set(reflect.Zero(rv.Type().Elem()))
+			}
+		}
+		return out.Interface()
+	default:
+		return v
+	}
 }
 
 // MarshalJSON 编码消息，用户单文本消息编码为字符串，其他编码为数组
@@ -489,6 +548,12 @@ func EstimateMessageTokens(m *Message) int {
 	if m == nil {
 		return 0
 	}
+	// Content / Arguments / Details 都可能被适配器在锁内原地改写（流式
+	// partial）：估算必须与写入互斥，否则流式期间并发压缩估算就是 data race
+	// Content / Arguments / Details 都可能被适配器在锁内原地改写（流式
+	// partial）：估算必须与写入互斥，否则流式期间并发压缩估算就是 data race
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	var chars int
 	for _, b := range m.Content {
 		switch b.Type {
