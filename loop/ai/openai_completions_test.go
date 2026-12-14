@@ -356,3 +356,71 @@ func TestOpenAICompletionsNullContent(t *testing.T) {
 		t.Errorf("reasoning_content = %v", assistant["reasoning_content"])
 	}
 }
+
+func TestOpenAICompletionsThinkingPatch(t *testing.T) {
+	// ThinkingLevelMap values are JSON merge patches on the request body:
+	// chat completions has no standard thinking field, so providers declare
+	// their own via the map.
+	cases := []struct {
+		name  string
+		level string
+		m     map[string]any
+		check func(t *testing.T, body map[string]any)
+	}{
+		{"mapped level injects patch", "high", map[string]any{
+			"high": map[string]any{"reasoning_effort": "high"},
+		}, func(t *testing.T, body map[string]any) {
+			if body["reasoning_effort"] != "high" {
+				t.Fatalf("reasoning_effort = %v, want high", body["reasoning_effort"])
+			}
+		}},
+		{"off entry disables thinking", "off", map[string]any{
+			"off": map[string]any{"enable_thinking": false},
+		}, func(t *testing.T, body map[string]any) {
+			if body["enable_thinking"] != false {
+				t.Fatalf("enable_thinking = %v, want false", body["enable_thinking"])
+			}
+		}},
+		{"unmapped level injects nothing", "medium", map[string]any{
+			"high": map[string]any{"reasoning_effort": "high"},
+		}, func(t *testing.T, body map[string]any) {
+			if _, ok := body["reasoning_effort"]; ok {
+				t.Fatalf("unexpected reasoning_effort: %v", body["reasoning_effort"])
+			}
+		}},
+		{"patch merges nested and deletes null", "low", map[string]any{
+			"low": map[string]any{"reasoning": map[string]any{"effort": "low", "exclude": true}, "max_tokens": nil},
+		}, func(t *testing.T, body map[string]any) {
+			r := body["reasoning"].(map[string]any)
+			if r["effort"] != "low" || r["exclude"] != true {
+				t.Fatalf("reasoning = %v", r)
+			}
+			if _, ok := body["max_tokens"]; ok {
+				t.Fatalf("max_tokens not deleted by patch: %v", body["max_tokens"])
+			}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotBody map[string]any
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+					t.Errorf("decode body: %v", err)
+				}
+				writeSSE(w,
+					`data: {"choices":[{"delta":{"content":"ok"}}]}`,
+					`data: {"choices":[{"delta":{},"finish_reason":"stop"}]}`,
+					`data: [DONE]`,
+				)
+			}))
+			defer srv.Close()
+
+			model := &Model{ID: "deepseek-chat", API: APIOpenAICompletions, Provider: "deepseek", BaseURL: srv.URL, Reasoning: true, ThinkingLevelMap: tc.m}
+			stream := openAICompletionsStream(model, &Context{SystemPrompt: "sys"}, &StreamOptions{APIKey: "sk-test", Reasoning: tc.level, MaxTokens: 400})
+			if _, _, err := collectStream(stream); err != nil {
+				t.Fatalf("stream: %v", err)
+			}
+			tc.check(t, gotBody)
+		})
+	}
+}

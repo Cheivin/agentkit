@@ -25,6 +25,10 @@ func anthropicMessagesStream(model *Model, ctx *Context, opts *StreamOptions) *E
 		headers := map[string]string{
 			"x-api-key":         opts.APIKey,
 			"anthropic-version": anthropicVersion,
+			// Anthropic-compatible gateways disagree on auth style (native
+			// x-api-key, Z.ai/MiniMax-style Bearer): send both and let each
+			// server ignore the one it doesn't know.
+			"Authorization": "Bearer " + opts.APIKey,
 		}
 		applyImpersonation(headers, model)
 		for k, v := range ApplyModelHeaders(model, opts) {
@@ -110,10 +114,40 @@ func buildAnthropicBody(model *Model, ctx *Context, opts *StreamOptions) ([]byte
 		}
 		body["tools"] = tools
 	}
-	if budget := resolveAnthropicThinking(model, opts); budget > 0 {
-		body["thinking"] = map[string]any{"type": "enabled", "budget_tokens": budget}
+	if !hasThinkingPatch(model, opts) {
+		if budget := resolveAnthropicThinking(model, opts); budget > 0 {
+			body["thinking"] = map[string]any{"type": "enabled", "budget_tokens": budget}
+		}
 	}
+	// Applied last so provider patches (e.g. output_config.effort) win over
+	// the defaults above.
+	applyAnthropicThinking(body, model, opts)
 	return json.Marshal(body)
+}
+
+// hasThinkingPatch reports whether the current level declares a merge-patch
+// object, in which case the legacy budget injection is skipped entirely.
+func hasThinkingPatch(model *Model, opts *StreamOptions) bool {
+	if model == nil || opts == nil {
+		return false
+	}
+	_, ok := model.ThinkingLevelMap[opts.Reasoning].(map[string]any)
+	return ok
+}
+
+// applyAnthropicThinking injects thinking parameters declared on the model.
+// A ThinkingLevelMap value is either a thinking token budget (number, legacy
+// manual mode) or a JSON merge patch (object) applied to the request body —
+// e.g. {"output_config":{"effort":"high"}} for adaptive-thinking models.
+func applyAnthropicThinking(body map[string]any, model *Model, opts *StreamOptions) {
+	if model == nil || opts == nil {
+		return
+	}
+	patch, ok := model.ThinkingLevelMap[opts.Reasoning].(map[string]any)
+	if !ok {
+		return
+	}
+	applyMergePatch(body, patch)
 }
 
 // resolveAnthropicThinking maps the unified thinking level to an Anthropic

@@ -300,3 +300,68 @@ func TestAnthropicConvertMergesAdjacentToolResults(t *testing.T) {
 		t.Fatalf("non-adjacent tool result must stay separate: %v", single)
 	}
 }
+
+func TestAnthropicThinkingPatch(t *testing.T) {
+	// Object ThinkingLevelMap values are JSON merge patches on the request
+	// body (adaptive-thinking models steer via output_config.effort); the
+	// legacy budget injection is skipped. Number values keep the budget path.
+	newSrv := func(t *testing.T, gotBody *map[string]any) *httptest.Server {
+		return newAnthropicServer(t, func(w http.ResponseWriter, r *http.Request) {
+			if err := json.NewDecoder(r.Body).Decode(gotBody); err != nil {
+				t.Errorf("decode body: %v", err)
+			}
+			writeSSE(w,
+				sseEvent("message_start", `{"type":"message_start","message":{"id":"m","usage":{"input_tokens":1,"output_tokens":0}}}`),
+				sseEvent("content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`),
+				sseEvent("content_block_stop", `{"type":"content_block_stop","index":0}`),
+				sseEvent("message_delta", `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}`),
+				sseEvent("message_stop", `{"type":"message_stop"}`),
+			)
+		})
+	}
+	run := func(t *testing.T, level string, m map[string]any) map[string]any {
+		var gotBody map[string]any
+		srv := newSrv(t, &gotBody)
+		defer srv.Close()
+		model := &Model{ID: "claude-opus-5-5", API: APIAnthropicMessages, Provider: "anthropic", BaseURL: srv.URL,
+			ContextWindow: 200000, MaxTokens: 64000, Reasoning: true, ThinkingLevelMap: m}
+		stream := anthropicMessagesStream(model, &Context{Messages: []*Message{NewUserTextMessage("hi")}},
+			&StreamOptions{APIKey: "sk-ant-test", Reasoning: level, MaxTokens: 300})
+		if _, _, err := collectStream(stream); err != nil {
+			t.Fatalf("stream: %v", err)
+		}
+		return gotBody
+	}
+
+	t.Run("object value applies effort patch without budget", func(t *testing.T) {
+		body := run(t, "high", map[string]any{
+			"high": map[string]any{"output_config": map[string]any{"effort": "high"}},
+		})
+		if _, ok := body["thinking"]; ok {
+			t.Fatalf("thinking budget injected despite object patch: %v", body["thinking"])
+		}
+		oc := body["output_config"].(map[string]any)
+		if oc["effort"] != "high" {
+			t.Fatalf("output_config = %v", oc)
+		}
+	})
+
+	t.Run("number value keeps budget injection", func(t *testing.T) {
+		body := run(t, "medium", map[string]any{"medium": 2048.0})
+		thinking := body["thinking"].(map[string]any)
+		if thinking["type"] != "enabled" || thinking["budget_tokens"] != 2048.0 {
+			t.Fatalf("thinking = %v", body["thinking"])
+		}
+		if _, ok := body["output_config"]; ok {
+			t.Fatalf("unexpected output_config: %v", body["output_config"])
+		}
+	})
+
+	t.Run("unmapped level falls back to default budget", func(t *testing.T) {
+		body := run(t, "low", map[string]any{"high": map[string]any{"output_config": map[string]any{"effort": "high"}}})
+		thinking := body["thinking"].(map[string]any)
+		if thinking["budget_tokens"] != 1024.0 {
+			t.Fatalf("thinking = %v, want default low budget", body["thinking"])
+		}
+	})
+}

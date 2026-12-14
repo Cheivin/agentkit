@@ -116,7 +116,45 @@ func buildCompletionsBody(model *Model, ctx *Context, opts *StreamOptions) ([]by
 	if max := computeMaxTokens(model, ctx, opts); max > 0 {
 		body["max_tokens"] = max
 	}
+	// Applied last so provider patches (e.g. reasoning_effort) win over the
+	// defaults above.
+	applyCompletionsThinking(body, model, opts)
 	return json.Marshal(body)
+}
+
+// applyCompletionsThinking injects thinking parameters declared on the model
+// into the request body. Chat completions has no standard thinking field, so
+// a ThinkingLevelMap value is a JSON merge patch applied to the body —
+// e.g. {"reasoning_effort":"low"} or {"enable_thinking":true}. Levels without
+// a map entry (including off/empty) inject nothing: unlike the anthropic and
+// responses adapters there is no standard default to guess.
+func applyCompletionsThinking(body map[string]any, model *Model, opts *StreamOptions) {
+	if model == nil || opts == nil || len(model.ThinkingLevelMap) == 0 {
+		return
+	}
+	patch, ok := model.ThinkingLevelMap[opts.Reasoning].(map[string]any)
+	if !ok {
+		return
+	}
+	applyMergePatch(body, patch)
+}
+
+// applyMergePatch applies an RFC 7386 JSON merge patch onto dst in place:
+// nested objects merge recursively, null deletes, anything else replaces.
+func applyMergePatch(dst map[string]any, patch map[string]any) {
+	for k, v := range patch {
+		if v == nil {
+			delete(dst, k)
+			continue
+		}
+		if pm, ok := v.(map[string]any); ok {
+			if dm, ok := dst[k].(map[string]any); ok {
+				applyMergePatch(dm, pm)
+				continue
+			}
+		}
+		dst[k] = v
+	}
 }
 
 // convertCompletionsMessages converts unified messages into chat completion
