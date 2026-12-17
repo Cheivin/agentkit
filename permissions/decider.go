@@ -28,6 +28,14 @@ type AskRequest struct {
 	Path     string `json:"path"`     // target path (path guard)
 	Reason   string `json:"reason"`   // human-readable rule description
 	Cwd      string `json:"cwd"`      // session working directory (context for approvers)
+
+	// 可选成员上下文（团队子成员审批时由宿主填充；零值兼容旧客户端）
+	MemberID        string `json:"memberId,omitempty"`        // 发起询问的成员 id
+	SessionID       string `json:"sessionId,omitempty"`       // 发起询问的会话 id
+	Source          string `json:"source,omitempty"`          // 来源（team:<memberId> 等）
+	RiskLevel       string `json:"riskLevel,omitempty"`       // 风险级别（readOnly/projectLocal/system/network/unknown）
+	SideEffectScope string `json:"sideEffectScope,omitempty"` // 副作用范围（shell/workspace/tool）
+	RuleID          string `json:"ruleId,omitempty"`          // 命中的规则标识
 }
 
 // AskResponse is the user's answer to an AskRequest.
@@ -574,9 +582,16 @@ func (d *Decider) resolveAskResult(ctx CheckContext, why string) (bool, string) 
 	if ctx.ToolName == "bash" {
 		req.Kind = "bash"
 		req.Command = normalizeCommand(commandArg(ctx.Args))
+		req.RiskLevel = classifyRisk(stripPrefixRunners(req.Command)).String()
+		req.SideEffectScope = "shell"
 	} else {
 		req.Kind = "tool"
 		req.Path = pathArg(ctx.Args)
+		req.RiskLevel = RiskReadOnly.String()
+		req.SideEffectScope = sideEffectScopeOf(ctx.ToolName)
+	}
+	if strings.HasPrefix(why, "bash rule:") {
+		req.RuleID = strings.TrimSpace(strings.TrimPrefix(why, "bash rule:"))
 	}
 	decision, reason, alwaysNew := d.resolveAsk(req)
 	if decision == Allow {
@@ -698,6 +713,15 @@ func (d *Decider) approveHighRisk(req AskRequest, level RiskLevel) (bool, string
 		return false, "LLM approval denied: " + reason
 	}
 	return true, ""
+}
+
+// sideEffectScopeOf 工具名映射副作用范围
+func sideEffectScopeOf(toolName string) string {
+	switch toolName {
+	case "write", "edit", "code":
+		return "workspace"
+	}
+	return "tool"
 }
 
 // shortArgs bounds a permission log's argument dump.

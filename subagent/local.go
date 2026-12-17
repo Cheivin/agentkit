@@ -47,6 +47,8 @@ type (
 		Timeout time.Duration
 		// OnEvent 子事件转发（source 形如 sub:<n>）；nil = 不转发
 		OnEvent func(source string, ev agent.AgentEvent)
+		// BeforeToolCall 子 agent 工具调用前的权限钩子（宿主注入独立 decider）；nil = 不检查
+		BeforeToolCall func(ctx agent.BeforeToolCallContext) (*agent.BeforeToolCallResult, error)
 		// Interrupt 新消息打断检查：非 nil 时在每次子事件处检查，返回 true 即
 		// 中止子 run（等待中的委托可被新输入打断）；nil = 不打断
 		Interrupt func() bool
@@ -196,13 +198,14 @@ func (l *Local) buildChild(ctx context.Context, req Request, mode ContextMode) *
 		getAPIKey = func(string) string { return l.opts.APIKey }
 	}
 	return agent.NewAgent(agent.AgentOptions{
-		SystemPrompt: l.opts.SystemPrompt,
-		Model:        model,
-		Tools:        tools,
-		Messages:     l.parentContext(ctx, req, mode),
-		StreamFn:     l.stream,
-		Guardrails:   guardrails,
-		GetAPIKey:    getAPIKey,
+		SystemPrompt:   l.opts.SystemPrompt,
+		Model:          model,
+		Tools:          tools,
+		Messages:       l.parentContext(ctx, req, mode),
+		StreamFn:       l.stream,
+		Guardrails:     guardrails,
+		BeforeToolCall: l.opts.BeforeToolCall,
+		GetAPIKey:      getAPIKey,
 		// 子 agent 不与主会话共享 session id：前缀缓存亲和是主会话与顾问之间的事
 		Logger: l.logger,
 	})
