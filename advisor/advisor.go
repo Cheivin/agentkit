@@ -4,6 +4,8 @@ package advisor
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -21,6 +23,12 @@ const DefaultTimeout = 5 * time.Minute
 
 // DefaultReserveTokens 裁剪材料时为顾问输出预留的 token
 const DefaultReserveTokens = 16384
+
+// ErrTimeout 顾问审阅超时（可用 errors.Is 判定）
+var ErrTimeout = errors.New("advisor timed out")
+
+// ErrCanceled 顾问审阅被取消/打断（可用 errors.Is 判定）
+var ErrCanceled = errors.New("advisor canceled")
 
 // interruptPollInterval 轮询新消息的间隔
 const interruptPollInterval = 200 * time.Millisecond
@@ -53,10 +61,42 @@ type (
 		MaxSteps int
 		// MaxTotalTokens ③ 形态 token 闸；0 = DefaultVerifiableMaxTokens
 		MaxTotalTokens int
+
+		// Form 顾问形态标识（evidence/snapshot/verifiable；仅用于生命周期事件）
+		Form string
+		// Lifecycle 审阅生命周期回调（全部可选；nil 安全）
+		Lifecycle Lifecycle
+	}
+
+	// Lifecycle 顾问审阅生命周期回调
+	Lifecycle struct {
+		OnStart  func(ReviewContext)                 // 审阅开始（不得阻塞）
+		OnFinish func(ReviewContext, *Review, error) // 审阅结束（含失败/超时/取消）
+	}
+
+	// ReviewContext 一次审阅的上下文（生命周期回调与记录使用）
+	ReviewContext struct {
+		ID         string
+		Reason     string
+		Loop       int
+		Model      string
+		Form       string
+		Timeout    time.Duration
+		StartedAt  time.Time
+		MaxRejects int
+	}
+
+	// Concern 顾问结构化意见条目
+	Concern struct {
+		Title    string `json:"title"`
+		Detail   string `json:"detail,omitempty"`
+		Severity string `json:"severity,omitempty"`
+		File     string `json:"file,omitempty"`
 	}
 
 	// Review 一次顾问短评
 	Review struct {
+		ID            string        // 审阅 id（生命周期与记录关联）
 		Text          string        // 短评正文
 		Model         string        // 顾问模型 provider/id
 		Timestamp     int64         // 审阅发起时间（Unix 毫秒，供按峰谷时段计费回放）
@@ -64,10 +104,16 @@ type (
 		Usage         *ai.Usage     // 本次用量
 		Notes         []string      // 材料省略标注
 		Truncated     bool          // 输出触顶
-		Reason        string        // 触发原因：on_demand | periodic | guardrail | final
+		Reason        string        // 触发原因：on_demand | manual | periodic | guardrail | final
 		Loop          int           // 触发时累计的 loop 序号（按需为 0）
 		Silent        bool          // true = NO_CONCERNS（默认沉默/验收通过）
 		CircuitBroken bool          // true = 终审触及熔断，未注入主循环，仅作未解决意见留存
+		Verdict       string        // pass | concerns | rejected
+		Concerns      []Concern     // 结构化意见（无正式条目时为空，正文仍保留）
+		RejectIndex   int           // 本次终审否决序号（1 起；非否决为 0）
+		MaxRejects    int           // 终审熔断上限
+		BackoffLevel  int           // 降频档位（0 = 基础频率）
+		NextReviewAt  int64         // 下次计划审阅时间（Unix 毫秒；loop 驱动无定时为 0）
 	}
 
 	// Advisor 顾问实例
@@ -143,13 +189,145 @@ func (a *Advisor) Tool() *agent.AgentTool {
 
 // Consult 向顾问模型发起一次按需独立请求并返回短评
 func (a *Advisor) Consult(ctx context.Context) (*Review, error) {
-	rev, err := a.consultWith(ctx, nil, a.systemPrompt(), nil, nil, nil)
+	return a.ConsultWithReason(ctx, "on_demand")
+}
+
+// ConsultWithReason 以指定 reason（on_demand/manual）发起一次独立咨询
+func (a *Advisor) ConsultWithReason(ctx context.Context, reason string) (*Review, error) {
+	if reason == "" {
+		reason = "on_demand"
+	}
+	rc := a.newReviewContext(reason, 0)
+	a.fireStart(rc)
+	rev, err := a.runConsult(func() (*Review, error) {
+		return a.consultWith(ctx, nil, a.systemPrompt(), nil, nil, nil)
+	})
 	if err != nil {
+		a.fireFinish(rc, nil, err)
 		return nil, err
 	}
-	rev.Reason = "on_demand"
+	rev.ID = rc.ID
+	rev.Reason = reason
+	rev.Loop = 0
 	rev.Silent = isNoConcerns(rev.Text)
+	rev.Verdict = verdictFor(rev.Silent)
+	rev.Concerns = parseConcerns(rev.Text, rev.Silent)
+	a.fireFinish(rc, rev, nil)
 	return rev, nil
+}
+
+// newReviewContext 生成审阅上下文（ID、模型、形态、超时与起始时间）
+func (a *Advisor) newReviewContext(reason string, loop int) ReviewContext {
+	form := a.opts.Form
+	if form == "" {
+		if a.opts.Tools != nil {
+			form = "verifiable"
+		} else {
+			form = "snapshot"
+		}
+	}
+	return ReviewContext{
+		ID:        newReviewID(),
+		Reason:    reason,
+		Loop:      loop,
+		Model:     modelID(a.opts.Model),
+		Form:      form,
+		Timeout:   a.opts.Timeout,
+		StartedAt: time.Now(),
+	}
+}
+
+// fireStart 安全触发 OnStart（回调 panic 不影响审阅）
+func (a *Advisor) fireStart(rc ReviewContext) {
+	if a.opts.Lifecycle.OnStart == nil {
+		return
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			a.logger.Warn("advisor lifecycle start panic", "panic", r)
+		}
+	}()
+	a.opts.Lifecycle.OnStart(rc)
+}
+
+// fireFinish 安全触发 OnFinish（回调 panic 不影响审阅）
+func (a *Advisor) fireFinish(rc ReviewContext, rev *Review, err error) {
+	if a.opts.Lifecycle.OnFinish == nil {
+		return
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			a.logger.Warn("advisor lifecycle finish panic", "panic", r)
+		}
+	}()
+	a.opts.Lifecycle.OnFinish(rc, rev, err)
+}
+
+// runConsult 执行审阅并把 panic 转为错误，保证 OnFinish 必被调用
+func (a *Advisor) runConsult(fn func() (*Review, error)) (rev *Review, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			rev = nil
+			err = fmt.Errorf("advisor panic: %v", r)
+		}
+	}()
+	return fn()
+}
+
+// newReviewID 生成短审阅 id
+func newReviewID() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return "arv_" + hex.EncodeToString(b[:])
+}
+
+// verdictFor 根据是否沉默映射 verdict
+func verdictFor(silent bool) string {
+	if silent {
+		return "pass"
+	}
+	return "concerns"
+}
+
+// parseConcerns 从短评正文提取最小结构化意见（仅作展示辅助，正文仍保留）
+func parseConcerns(text string, silent bool) []Concern {
+	if silent {
+		return nil
+	}
+	lines := strings.Split(strings.TrimSpace(text), "\n")
+	var out []Concern
+	var cur *Concern
+	for _, raw := range lines {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		title := ""
+		lower := strings.ToLower(line)
+		for _, prefix := range []string{"concern", "finding", "问题", "风险", "建议"} {
+			if strings.HasPrefix(lower, prefix) {
+				title = strings.TrimSpace(strings.TrimLeft(line[len(prefix):], " :：—-"))
+				break
+			}
+		}
+		if title != "" {
+			if cur != nil {
+				out = append(out, *cur)
+			}
+			cur = &Concern{Title: title, Severity: "warning"}
+			continue
+		}
+		if cur != nil {
+			if cur.Detail != "" {
+				cur.Detail += "\n"
+			}
+			cur.Detail += line
+		}
+	}
+	if cur != nil {
+		out = append(out, *cur)
+	}
+	return out
 }
 
 // prepareMaterial 组装送审材料（ac 为 nil 时从主循环取快照）
@@ -336,10 +514,10 @@ func (a *Advisor) systemPrompt() string {
 // terminalError 把终止态翻译成可读错误，区分打断、超时与供应商失败
 func (a *Advisor) terminalError(final *ai.Message, reqCtx context.Context, interrupted bool) error {
 	if interrupted {
-		return errors.New("advisor interrupted by a new message")
+		return fmt.Errorf("%w: interrupted by a new message", ErrCanceled)
 	}
 	if errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
-		return fmt.Errorf("advisor timed out after %s", a.opts.Timeout)
+		return fmt.Errorf("%w after %s", ErrTimeout, a.opts.Timeout)
 	}
 	if final.ErrorMessage != "" {
 		return errors.New("advisor request failed: " + final.ErrorMessage)

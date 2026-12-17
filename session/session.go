@@ -328,10 +328,17 @@ func ContextEntriesToMessages(entries []*SessionEntry) []*ai.Message {
 				messages = append(messages, e.Message)
 			}
 		case EntryCompaction:
+			details := map[string]any{"customType": "compaction", "tokensBefore": e.TokensBefore}
+			if m, ok := e.Details.(map[string]any); ok {
+				for k, v := range m {
+					details[k] = v
+				}
+			}
 			messages = append(messages, &ai.Message{
 				Role: ai.RoleUser,
 				Content: []ai.ContentBlock{ai.TextBlock(
 					"<compaction-summary>\n" + e.Summary + "\n</compaction-summary>")},
+				Details:   details,
 				Timestamp: e.Timestamp,
 			})
 		case EntryBranchSummary:

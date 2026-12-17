@@ -167,6 +167,11 @@ defer detach()
 由只读 subagent 多轮自查工作区后再给结论，步数与累计 token 双闸封顶单次成本。
 开启即会把完整对话（含工具结果与图片）发给顾问模型供应商并按其计费。
 
+`Options.Form` 与 `Options.Lifecycle`（`OnStart` / `OnFinish`）供宿主订阅审阅生命周期并落记录，
+`Review` 带 `ID` / `Verdict` / `Concerns` / `RejectIndex` / `MaxRejects` / `BackoffLevel`；
+超时与取消分别以 `advisor.ErrTimeout`、`advisor.ErrCanceled` 返回，周期模式通过
+`PeriodicState.BackoffLevel` 暴露退避档位。
+
 ### 子任务委托
 
 沿用上文的 `a`、`model` 与 `ops`：

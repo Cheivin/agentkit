@@ -92,6 +92,7 @@ type (
 		EffectiveReadWeight   float64 // 当前生效的只读动作权重
 		ConsecutiveNoConcerns int     // 连续 NO_CONCERNS 次数
 		FinalRejects          int     // 本用户回合终审未通过次数
+		BackoffLevel          int     // 降频档位（0 = 基础频率）
 	}
 
 	// Periodic 定期审阅控制器：不挂载 advisor() 工具，以 PrepareNextTurn 做运行中
@@ -121,6 +122,7 @@ type (
 		hasActivityInSegment   bool
 		hasProgressSinceReview bool
 		effectiveEveryN        int
+		backoffLevel           int
 		consecutiveNoConcerns  int
 		finalRejects           int
 		lastRejectFingerprint  string
@@ -251,6 +253,7 @@ func (p *Periodic) State() PeriodicState {
 		EffectiveReadWeight:   p.readWeight,
 		ConsecutiveNoConcerns: p.consecutiveNoConcerns,
 		FinalRejects:          p.finalRejects,
+		BackoffLevel:          p.backoffLevel,
 	}
 }
 
@@ -292,6 +295,7 @@ func (p *Periodic) OnGuardrailSignal(sig agent.Signal) {
 	// 出现空转/失败信号说明不再平稳：立即回到基础评审频率
 	p.consecutiveNoConcerns = 0
 	p.effectiveEveryN = p.baseEveryN
+	p.backoffLevel = 0
 	p.pendingSignals = append(p.pendingSignals, sig)
 	if len(p.pendingSignals) > maxPendingSignals {
 		p.pendingSignals = p.pendingSignals[len(p.pendingSignals)-maxPendingSignals:]
@@ -378,7 +382,11 @@ func (p *Periodic) PrepareNextTurn(ctx context.Context, tc *agent.TurnContext) (
 	}
 
 	extraNotes := formatSignalNotes(signals)
-	rev, err := p.advisor.consultWith(ctx, tc.Context, p.inFlightPrompt, extraNotes, nil, nil)
+	rc := p.advisor.newReviewContext(reason, loopNum)
+	p.advisor.fireStart(rc)
+	rev, err := p.advisor.runConsult(func() (*Review, error) {
+		return p.advisor.consultWith(ctx, tc.Context, p.inFlightPrompt, extraNotes, nil, nil)
+	})
 
 	// 无论成功或失败都闭合审阅边界，避免失败时立刻在下一轮重刷
 	p.mu.Lock()
@@ -391,15 +399,21 @@ func (p *Periodic) PrepareNextTurn(ctx context.Context, tc *agent.TurnContext) (
 		}
 		p.guardrailAlertPending = true
 		p.mu.Unlock()
+		p.advisor.fireFinish(rc, nil, err)
 		p.advisor.logger.Warn("advisor periodic review failed", "reason", reason, "err", err)
 		return nil, nil
 	}
+	rev.ID = rc.ID
 	rev.Reason = reason
 	rev.Loop = loopNum
 	rev.Silent = isNoConcerns(rev.Text)
+	rev.Verdict = verdictFor(rev.Silent)
+	rev.Concerns = parseConcerns(rev.Text, rev.Silent)
 	p.updateBackoffLocked(rev.Silent)
+	rev.BackoffLevel = p.backoffLevel
 	p.mu.Unlock()
 
+	p.advisor.fireFinish(rc, rev, nil)
 	if p.onReview != nil {
 		p.onReview(rev)
 	}
@@ -442,7 +456,12 @@ func (p *Periodic) TurnStopping(ctx context.Context, sc agent.TurnStoppingContex
 	fp := candidateEvidenceFingerprint(sc.Message, sc.Context)
 	extraNotes := formatSignalNotes(signals)
 
-	rev, err := p.advisor.consultWith(ctx, sc.Context, p.finalPrompt, extraNotes, msgs, notes)
+	rc := p.advisor.newReviewContext("final", loopNum)
+	rc.MaxRejects = p.maxFinalRejects
+	p.advisor.fireStart(rc)
+	rev, err := p.advisor.runConsult(func() (*Review, error) {
+		return p.advisor.consultWith(ctx, sc.Context, p.finalPrompt, extraNotes, msgs, notes)
+	})
 
 	p.mu.Lock()
 	p.resetReviewBoundaryLocked()
@@ -454,17 +473,24 @@ func (p *Periodic) TurnStopping(ctx context.Context, sc agent.TurnStoppingContex
 		}
 		p.guardrailAlertPending = true
 		p.mu.Unlock()
+		p.advisor.fireFinish(rc, nil, err)
 		p.advisor.logger.Warn("advisor final review failed", "err", err)
 		return nil, nil
 	}
+	rev.ID = rc.ID
 	rev.Reason = "final"
 	rev.Loop = loopNum
 	rev.Silent = isNoConcerns(rev.Text)
+	rev.Concerns = parseConcerns(rev.Text, rev.Silent)
 	if rev.Silent {
 		p.updateBackoffLocked(true)
 		p.finalRejects = 0
 		p.lastRejectFingerprint = ""
+		rev.Verdict = "pass"
+		rev.MaxRejects = p.maxFinalRejects
+		rev.BackoffLevel = p.backoffLevel
 		p.mu.Unlock()
+		p.advisor.fireFinish(rc, rev, nil)
 		if p.onReview != nil {
 			p.onReview(rev)
 		}
@@ -472,14 +498,19 @@ func (p *Periodic) TurnStopping(ctx context.Context, sc agent.TurnStoppingContex
 	}
 
 	// 未通过终审：复位降频并检查双熔断条件
+	rev.Verdict = "rejected"
 	p.updateBackoffLocked(false)
 	p.finalRejects++
+	rev.RejectIndex = p.finalRejects
+	rev.MaxRejects = p.maxFinalRejects
+	rev.BackoffLevel = p.backoffLevel
 	hitMax := p.finalRejects >= p.maxFinalRejects
 	unchanged := p.lastRejectFingerprint != "" && fp == p.lastRejectFingerprint
 	p.lastRejectFingerprint = fp
 	if hitMax || unchanged {
 		rev.CircuitBroken = true
 		p.mu.Unlock()
+		p.advisor.fireFinish(rc, rev, nil)
 		p.advisor.logger.Warn("advisor final review circuit broken",
 			"rejects", p.finalRejects, "max", p.maxFinalRejects, "unchanged", unchanged)
 		if p.onReview != nil {
@@ -489,6 +520,7 @@ func (p *Periodic) TurnStopping(ctx context.Context, sc agent.TurnStoppingContex
 	}
 	p.mu.Unlock()
 
+	p.advisor.fireFinish(rc, rev, nil)
 	if p.onReview != nil {
 		p.onReview(rev)
 	}
@@ -535,6 +567,7 @@ func (p *Periodic) updateBackoffLocked(silent bool) {
 	if !silent {
 		p.consecutiveNoConcerns = 0
 		p.effectiveEveryN = p.baseEveryN
+		p.backoffLevel = 0
 		return
 	}
 	p.consecutiveNoConcerns++
