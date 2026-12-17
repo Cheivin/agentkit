@@ -25,7 +25,7 @@ type SystemPromptOptions struct {
 	// ProjectContext is the AGENTS.md/CLAUDE.md content from the cwd, if any.
 	ProjectContext string
 	// Product is the host product name shown in the default template (e.g.
-	// the host CLI's name); empty renders a neutral "a command-line agent harness".
+	// the host CLI's name); empty renders a neutral "an interactive agent harness".
 	Product string
 	// SkillsBlock is the host-formatted skills block (e.g. the output of
 	// skills.FormatSkillsForPrompt); empty = none.
@@ -109,32 +109,32 @@ func platform() string {
 func defaultSystemPrompt(product string, tools []*agent.AgentTool, codeDiscipline bool) string {
 	var out strings.Builder
 	if product != "" {
-		out.WriteString("You are an AI assistant operating inside " + product + ", a command-line agent harness.\n")
+		out.WriteString("You are an AI assistant operating inside " + product + ", an interactive agent harness.\n")
 	} else {
-		out.WriteString("You are an AI assistant operating inside a command-line agent harness.\n")
+		out.WriteString("You are an AI assistant operating inside an interactive agent harness.\n")
 	}
 	out.WriteString(`You complete user requests by using the available tools and reporting back. Your
 replies are rendered as GitHub-flavored Markdown.
 
 ## Operating rules
 `)
-	// 专用工具守则只在挂了文件工具时注入（非编码宿主的工具集没有可指的对象）
-	if hasFileTools(tools) {
-		out.WriteString(`- Prefer a dedicated tool over a shell command when one fits: use the read,
-  write, edit, grep, find and ls tools rather than cat/sed/grep via bash.
-`)
+	// 专用工具守则按实际挂载的工具生成，避免提示词提到不存在的工具
+	if rule := dedicatedToolRule(tools); rule != "" {
+		out.WriteString("- " + rule + "\n")
 	}
 	out.WriteString(`- When you reference a file, show its path; use ` + "`file:line`" + ` when it helps
   locate a specific spot.
-- A denied tool call or a blocked command is a decision, not an error: change
-  your approach instead of retrying the same call verbatim.
+- A failed or denied tool call is feedback, not an error to repeat: read the
+  error or reason and change your approach instead of retrying the same call
+  verbatim.
 - Do not help with destructive or malicious actions (data destruction, attacks
   on third parties, credential theft, evasion of security controls).
 
 ## Working with the user
 - Your text output is what the user reads; write it for a teammate who stepped
   away and is catching up, not for a log file.
-- Lead with the outcome: state what happened before the supporting detail.
+- Lead with the outcome: state what happened before the supporting detail, and
+  say what you verified.
 - Be concise, but readable: completeness beats brevity. Drop details that would
   not change what the reader does next, rather than compressing prose into
   fragments.
@@ -180,15 +180,49 @@ replies are rendered as GitHub-flavored Markdown.
 	return out.String()
 }
 
-// hasFileTools 报告工具集中是否挂了内置文件工具（决定"优先专用工具"守则是否注入）
-func hasFileTools(tools []*agent.AgentTool) bool {
+// dedicatedToolRule 按实际挂载的文件类工具生成"优先专用工具"守则；
+// 没有这类工具时返回空串，不向非编码宿主注入无对象的守则
+func dedicatedToolRule(tools []*agent.AgentTool) string {
+	have := make(map[string]bool, len(tools))
 	for _, t := range tools {
-		switch t.Name {
-		case "read", "write", "edit", "grep", "find", "ls":
-			return true
+		have[t.Name] = true
+	}
+	var io, search []string
+	for _, name := range []string{"read", "write", "edit"} {
+		if have[name] {
+			io = append(io, name)
 		}
 	}
-	return false
+	for _, name := range []string{"grep", "find", "ls"} {
+		if have[name] {
+			search = append(search, name)
+		}
+	}
+	if len(io) == 0 && len(search) == 0 {
+		return ""
+	}
+	var parts []string
+	if len(io) > 0 {
+		parts = append(parts, "use "+joinToolNames(io)+" instead of cat/sed/heredocs")
+	}
+	if len(search) > 0 {
+		parts = append(parts, "use "+joinToolNames(search)+" instead of shell grep/find/ls")
+	}
+	return "Prefer a dedicated tool over a shell command when one fits: " + strings.Join(parts, "; ") + "."
+}
+
+// joinToolNames 把工具名列表拼成 a, b and c
+func joinToolNames(names []string) string {
+	switch len(names) {
+	case 0:
+		return ""
+	case 1:
+		return names[0]
+	case 2:
+		return names[0] + " and " + names[1]
+	default:
+		return strings.Join(names[:len(names)-1], ", ") + " and " + names[len(names)-1]
+	}
 }
 
 func firstLine(s string) string {

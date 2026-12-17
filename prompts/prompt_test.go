@@ -152,6 +152,29 @@ func TestBuildSystemPromptCodingToggles(t *testing.T) {
 	}
 }
 
+// TestDedicatedToolRuleOnlyNamesMountedTools 守则只提实际挂载的工具，不点名缺失的搜索工具
+func TestDedicatedToolRuleOnlyNamesMountedTools(t *testing.T) {
+	p := BuildSystemPrompt(SystemPromptOptions{
+		Tools: []*agent.AgentTool{
+			{Name: "read", Description: "Read a file"},
+			{Name: "write", Description: "Write a file"},
+			{Name: "edit", Description: "Edit a file"},
+		},
+		Cwd: "/tmp",
+	})
+	if !strings.Contains(p, "use read, write and edit instead of cat/sed/heredocs") {
+		t.Fatalf("missing mounted file tool rule: %q", p)
+	}
+	_, rule, ok := strings.Cut(p, "Prefer a dedicated tool")
+	if !ok {
+		t.Fatalf("missing dedicated tool rule: %q", p)
+	}
+	rule, _, _ = strings.Cut(rule, "\n")
+	if strings.Contains(rule, "grep") || strings.Contains(rule, "find") || strings.Contains(rule, " ls ") {
+		t.Fatalf("rule names unmounted tools: %q", rule)
+	}
+}
+
 // TestLoadPromptTemplatesBareFrontmatter 内容恰为 --- 时不得越界
 func TestLoadPromptTemplatesBareFrontmatter(t *testing.T) {
 	dir := t.TempDir()

@@ -36,17 +36,13 @@ func CodeTool(ops *Operations) *agent.AgentTool {
 	module := codeModuleName(ops.EnvPrefix)
 	return &agent.AgentTool{
 		Name: "code",
-		Description: `Execute a script (JavaScript or Python) that orchestrates tool calls programmatically. ` +
-			`PREFER this tool when a task needs multiple tool calls, loops, or data aggregation ` +
-			`(e.g. counting occurrences across files, summing values, processing many paths) — one script ` +
-			`replaces many individual read/bash calls and keeps the context small. ` +
-			`Use for batch operations, data aggregation, and multi-step sequences with dependencies. ` +
+		Description: `Execute a script (JavaScript or Python) that orchestrates tool calls programmatically.` + "\n" +
+			`Use it for batch operations, loops, or data aggregation where one script replaces many separate tool calls and keeps the context small. ` +
 			`In the script, import the generated ` + module + ` module: JavaScript: const tools = require('./` + module + `'); ` +
 			`Python: import ` + module + `. Available async functions: read({path}), write({path, content}), ` +
-			`edit({path, edits}), bash({command, timeout}), grep({pattern, path}), find({path, pattern}), ls({path}). ` +
-			`Each returns {output, isError}. Process/filter/aggregate data in the script and print only the ` +
-			`conclusion with console.log/print — the script's stdout is what the model sees. ` +
-			`Prefer this tool over many individual read/bash calls when results need aggregation or looping.`,
+			`edit({path, edits}), bash({command, timeout}); grep({pattern, path}), find({path, pattern}) and ls({path}) ` +
+			`are available when those tools are mounted in the session. Each returns {output, isError}. ` +
+			`Process and aggregate in the script, then print only the conclusion — the script's stdout is what the model sees.`,
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
