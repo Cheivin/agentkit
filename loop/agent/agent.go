@@ -21,7 +21,7 @@ type AgentOptions struct {
 	Messages      []*ai.Message
 
 	// Models 是内置模型请求层的实例（可选）：设置后可自定义凭据存储、
-	// HTTP 客户端、User-Agent、停滞预算与日志；nil 时使用 ai.DefaultStream
+	// HTTP 客户端、User-Agent、停滞预算与日志；nil 时使用默认实例
 	// （环境变量/请求级密钥）。它是"内置请求调用"的配置入口，不是必填项。
 	Models *ai.Models
 

@@ -278,12 +278,6 @@ func (m *Models) Stream(model *Model, ctx *Context, opts *StreamOptions) *EventS
 	})
 }
 
-// DefaultStream dispatches a request through the global API registry without
-// a credential store: explicit keys and environment variables only.
-func DefaultStream(model *Model, ctx *Context, opts *StreamOptions) *EventStream {
-	return NewModels(nil).Stream(model, ctx, opts)
-}
-
 // isLocalBaseURL reports whether the endpoint is a local host (localhost,
 // loopback), which typically needs no API key.
 func isLocalBaseURL(baseURL string) bool {

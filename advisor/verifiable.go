@@ -81,6 +81,7 @@ func (a *Advisor) verifiableConsult(ctx context.Context, sysPrompt string, msgs 
 	return &Review{
 		Text:      out,
 		Model:     modelID(a.opts.Model),
+		Timestamp: started.UnixMilli(),
 		Duration:  time.Since(started),
 		Usage:     res.Usage,
 		Truncated: res.Truncated,

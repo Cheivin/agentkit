@@ -43,6 +43,17 @@ func (s *AuthStore) GetAPIKey(provider string) (string, bool) {
 	return k, ok
 }
 
+// Keys 返回 provider → key 的快照副本
+func (s *AuthStore) Keys() map[string]string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[string]string, len(s.keys))
+	for provider, key := range s.keys {
+		out[provider] = key
+	}
+	return out
+}
+
 // Reload re-reads auth.json from disk so credential edits take effect without
 // a restart. A missing file clears the store; a parse error keeps the current
 // keys.
@@ -97,23 +108,11 @@ func (s *AuthStore) persistLocked() error {
 	for provider, key := range s.keys {
 		raw[provider] = map[string]any{"type": "api_key", "key": key}
 	}
-	if err := os.MkdirAll(dirOf(s.path), 0o755); err != nil {
-		return err
-	}
 	data, err := json.MarshalIndent(raw, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(s.path, data, 0o600)
-}
-
-func dirOf(path string) string {
-	for i := len(path) - 1; i >= 0; i-- {
-		if path[i] == '/' {
-			return path[:i]
-		}
-	}
-	return "."
+	return writeFileAtomic(s.path, append(data, '\n'), 0o600)
 }
 
 var _ ai.CredentialStore = (*AuthStore)(nil)

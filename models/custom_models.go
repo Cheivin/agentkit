@@ -52,7 +52,7 @@ func SaveCustomModels(modelsFile string, models []*ai.Model) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(modelsFile, append(data, '\n'), 0o644)
+	return writeFileAtomic(modelsFile, append(data, '\n'), 0o600)
 }
 
 // MergeModelEdit 编辑保存合并：请求未携带的扩展字段回填旧值。配置 UI 只覆盖

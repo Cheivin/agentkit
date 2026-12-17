@@ -26,7 +26,7 @@ type (
 		Model *ai.Model
 		// APIKey 显式请求密钥（空 = 走存储/环境变量，语义与主循环一致）
 		APIKey string
-		// Models 请求网关实例（凭据 / HTTP / 日志）；nil 时用 ai.DefaultStream
+		// Models 请求网关实例（凭据 / HTTP / 日志）；nil 时新建默认实例
 		Models *ai.Models
 		// StreamFn 完全接管请求（优先于 Models）
 		StreamFn agent.StreamFn
@@ -82,7 +82,7 @@ func NewLocal(opts Options) *Local {
 		if opts.Models != nil {
 			l.stream = opts.Models.Stream
 		} else {
-			l.stream = ai.DefaultStream
+			l.stream = ai.NewModels(nil).Stream
 		}
 	}
 	return l

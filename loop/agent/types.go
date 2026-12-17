@@ -189,12 +189,12 @@ type StreamFn func(model *ai.Model, ctx *ai.Context, opts *ai.StreamOptions) *ai
 
 // defaultStreamFn 返回内置请求层的默认实现：
 //   - 给了 Models：用该实例（可携带凭据存储/HTTP 客户端等选项）
-//   - 否则：ai.DefaultStream（环境变量与请求级密钥，无凭据存储）
+//   - 否则：新建无凭据存储、无选项的默认实例（环境变量与请求级密钥）
 func defaultStreamFn(models *ai.Models) StreamFn {
 	if models != nil {
 		return models.Stream
 	}
-	return ai.DefaultStream
+	return ai.NewModels(nil).Stream
 }
 
 // TurnContext describes a completed turn for the prepareNextTurn hook.

@@ -23,14 +23,11 @@ var defaultEnvKeys = map[string][]string{
 	"moonshot":   {"MOONSHOT_API_KEY"},
 	"zhipu":      {"ZHIPU_API_KEY", "BIGMODEL_API_KEY"},
 	"zai":        {"ZAI_API_KEY"},
-	"mistral":    {"MISTRAL_API_KEY"},
-	"groq":       {"GROQ_API_KEY"},
+	"minimax":    {"MINIMAX_API_KEY"},
+	"doubao":     {"DOUBAO_API_KEY", "ARK_API_KEY"},
+	"gemini":     {"GEMINI_API_KEY", "GOOGLE_API_KEY"},
 	"openrouter": {"OPENROUTER_API_KEY"},
 	"xai":        {"XAI_API_KEY"},
-	"cerebras":   {"CEREBRAS_API_KEY"},
-	"fireworks":  {"FIREWORKS_API_KEY"},
-	"together":   {"TOGETHER_API_KEY"},
-	"nvidia":     {"NVIDIA_API_KEY"},
 	"local":      {},
 }
 
@@ -39,7 +36,11 @@ var defaultEnvKeys = map[string][]string{
 // the exported view of defaultEnvKeys for config UIs and the builtin provider
 // catalog.
 func EnvKeysFor(provider string) []string {
-	return envKeysFor(provider)
+	keys := envKeysFor(provider)
+	if len(keys) == 0 {
+		return nil
+	}
+	return append([]string(nil), keys...)
 }
 
 // envKeysFor returns the environment variables that may hold a key for the
@@ -80,8 +81,8 @@ func ResolveAPIKey(model *Model, opts *StreamOptions, store CredentialStore) str
 func MissingAPIKeyError(model *Model) error {
 	envs := envKeysFor(model.Provider)
 	if len(envs) == 0 {
-		return fmt.Errorf("no API key for provider %q. Configure credentials first", model.Provider)
+		return fmt.Errorf("no API key for provider %q. Configure credentials.", model.Provider)
 	}
-	return fmt.Errorf("no API key for provider %q. Set %s or configure credentials",
+	return fmt.Errorf("no API key for provider %q. Set %s or configure credentials.",
 		model.Provider, strings.Join(envs, " or "))
 }

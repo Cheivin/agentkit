@@ -1003,7 +1003,7 @@ func TestAgentAdapterInvalidToolCallJSONEndToEnd(t *testing.T) {
 				},
 			}
 			model := &ai.Model{ID: "test-model", API: api, Provider: "test", BaseURL: srv.URL}
-			a := NewAgent(AgentOptions{Model: model, Tools: []*AgentTool{tool}, StreamFn: ai.DefaultStream})
+			a := NewAgent(AgentOptions{Model: model, Tools: []*AgentTool{tool}, StreamFn: ai.NewModels(nil).Stream})
 			if err := a.Prompt("go"); err != nil {
 				t.Fatalf("prompt: %v", err)
 			}

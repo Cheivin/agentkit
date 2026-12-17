@@ -70,7 +70,7 @@ func TestBuiltinRequestLayer(t *testing.T) {
 	if !strings.Contains(gotBody, `"messages"`) {
 		t.Fatalf("request body = %q", gotBody)
 	}
-	// 默认流模式（DefaultStream）也必须把 Agent 注入的 Logger 透传到请求层。
+	// 默认流模式（未注入 StreamFn/Models）也必须把 Agent 注入的 Logger 透传到请求层。
 	if !strings.Contains(logs.String(), "ai request") {
 		t.Fatalf("builtin stream dropped logger output: %q", logs.String())
 	}

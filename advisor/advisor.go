@@ -59,6 +59,7 @@ type (
 	Review struct {
 		Text          string        // 短评正文
 		Model         string        // 顾问模型 provider/id
+		Timestamp     int64         // 审阅发起时间（Unix 毫秒，供按峰谷时段计费回放）
 		Duration      time.Duration // 耗时
 		Usage         *ai.Usage     // 本次用量
 		Notes         []string      // 材料省略标注
@@ -98,7 +99,7 @@ func New(opts Options) (*Advisor, error) {
 		if opts.Models != nil {
 			opts.StreamFn = opts.Models.Stream
 		} else {
-			opts.StreamFn = ai.DefaultStream
+			opts.StreamFn = ai.NewModels(nil).Stream
 		}
 	}
 	logger := logging.OrDiscard(opts.Logger)
@@ -266,6 +267,7 @@ func (a *Advisor) consultWith(ctx context.Context, ac *agent.AgentContext, sysPr
 	review := &Review{
 		Text:      text,
 		Model:     modelID(a.opts.Model),
+		Timestamp: started.UnixMilli(),
 		Duration:  duration,
 		Usage:     final.Usage,
 		Notes:     notes,

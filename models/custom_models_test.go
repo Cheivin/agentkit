@@ -45,6 +45,33 @@ func TestSaveCustomModelsRoundTrip(t *testing.T) {
 	}
 }
 
+// TestSaveCustomModelsAtomic0600AndDedup：保存原子落盘、收紧 0600、按 provider/id 去重
+func TestSaveCustomModelsAtomic0600AndDedup(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "agent", "models.json")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("[]"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	in := []*ai.Model{
+		{ID: "m1", Provider: "p", Name: "first"},
+		{ID: "m1", Provider: "p", Name: "dup"},
+		{ID: "m2", Provider: "p", Name: "second"},
+	}
+	if err := SaveCustomModels(path, in); err != nil {
+		t.Fatal(err)
+	}
+	assertPermAndNoTemp(t, path, 0o600)
+	out, err := LoadCustomModels(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out) != 2 || out[0].Name != "first" || out[1].ID != "m2" {
+		t.Fatalf("deduped models = %+v", out)
+	}
+}
+
 // TestMergeModelEdit：编辑保存合并——请求未携带的扩展字段回填旧值，
 // 显式传空（headers 置空对象）允许清除；新建（旧条目 nil）原样返回。
 func TestMergeModelEdit(t *testing.T) {
