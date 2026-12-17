@@ -2,6 +2,9 @@ package tools
 
 import (
 	"context"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -20,6 +23,9 @@ func fakeCaller(name string, args map[string]any) (string, bool, error) {
 	case "read":
 		p, _ := args["path"].(string)
 		return "read-ok: " + p, false, nil
+	case "write":
+		content, _ := args["content"].(string)
+		return fmt.Sprintf("write-ok: %d", len(content)), false, nil
 	}
 	return "unknown tool: " + name, true, nil
 }
@@ -155,6 +161,74 @@ func TestCodeToolMissingRuntime(t *testing.T) {
 	}
 	if !strings.Contains(result.Content[0].Text, "DOGE_CODE_RUNTIME") {
 		t.Errorf("missing runtime message = %q", result.Content[0].Text)
+	}
+}
+
+func TestCodeToolWorkingDir(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "data.txt"), []byte("cwd-ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ops := &Operations{
+		CodeCaller: fakeCaller,
+		EnvPrefix:  "DOGE",
+		Abs: func(p string) (string, error) {
+			if filepath.IsAbs(p) {
+				return p, nil
+			}
+			return filepath.Join(dir, p), nil
+		},
+	}
+	tool := CodeTool(ops)
+	result, err := tool.Execute("t-cwd", map[string]any{
+		"language": "js",
+		"script":   `const fs = require('fs'); console.log(fs.readFileSync('data.txt', 'utf8'));`,
+		"timeout":  float64(15),
+	}, context.Background(), nil)
+	if err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	if got := strings.TrimSpace(result.Content[0].Text); got != "cwd-ok" {
+		t.Fatalf("cwd output = %q, want cwd-ok", got)
+	}
+}
+
+func TestCodeToolPythonKwargsAndAttributes(t *testing.T) {
+	ops := &Operations{CodeCaller: fakeCaller, EnvPrefix: "DOGE"}
+	tool := CodeTool(ops)
+	result, err := tool.Execute("t-kwargs", map[string]any{
+		"language": "python",
+		"script": "import doge_tools\n" +
+			"r = doge_tools.read(path='/tmp/x')\n" +
+			"print(r.output + '|' + r['output'] + '|' + str(r.isError))\n",
+		"timeout": float64(15),
+	}, context.Background(), nil)
+	if err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	if got := strings.TrimSpace(result.Content[0].Text); got != "read-ok: /tmp/x|read-ok: /tmp/x|False" {
+		t.Fatalf("python kwargs output = %q", got)
+	}
+}
+
+func TestCodeToolLargeArgument(t *testing.T) {
+	ops := &Operations{CodeCaller: fakeCaller, EnvPrefix: "DOGE"}
+	tool := CodeTool(ops)
+	result, err := tool.Execute("t-big", map[string]any{
+		"language": "js",
+		"script": `const tools = require('./doge_tools');
+(async () => {
+  const r = await tools.write({path: '/tmp/big.txt', content: 'x'.repeat(100 * 1024)});
+  console.log(r.output);
+})().catch(e => { console.error(e.message); process.exit(1); });
+`,
+		"timeout": float64(8),
+	}, context.Background(), nil)
+	if err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	if got := strings.TrimSpace(result.Content[0].Text); got != "write-ok: 102400" {
+		t.Fatalf("large arg output = %q", got)
 	}
 }
 

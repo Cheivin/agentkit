@@ -37,12 +37,17 @@ func CodeTool(ops *Operations) *agent.AgentTool {
 	return &agent.AgentTool{
 		Name: "code",
 		Description: `Execute a script (JavaScript or Python) that orchestrates tool calls programmatically.` + "\n" +
+			`The script runs in the session working directory; its stdout is what the model sees. ` +
 			`Use it for batch operations, loops, or data aggregation where one script replaces many separate tool calls and keeps the context small. ` +
 			`In the script, import the generated ` + module + ` module: JavaScript: const tools = require('./` + module + `'); ` +
-			`Python: import ` + module + `. Available async functions: read({path}), write({path, content}), ` +
+			`Python: import ` + module + `. Callable functions (executed one at a time, in order): read({path}), write({path, content}), ` +
 			`edit({path, edits}), bash({command, timeout}); grep({pattern, path}), find({path, pattern}) and ls({path}) ` +
-			`are available when those tools are mounted in the session. Each returns {output, isError}. ` +
-			`Process and aggregate in the script, then print only the conclusion — the script's stdout is what the model sees.`,
+			`only work when those tools are mounted in the session (the base tool set mounts read, bash, edit, write). ` +
+			`Each returns {output, isError}; check isError and continue when a call fails. ` +
+			`Python functions accept a dict or keyword arguments and return a dict whose fields are also readable as attributes ` +
+			`(e.g. print(` + module + `.bash(command='ls').output)). JavaScript example: ` +
+			`(async () => { const tools = require('./` + module + `'); const r = await tools.bash({command: 'ls'}); console.log(r.output); })() ` +
+			`Process and aggregate in the script, then print only the conclusion.`,
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -73,7 +78,13 @@ func CodeTool(ops *Operations) *agent.AgentTool {
 			if timeout <= 0 {
 				timeout = 120
 			}
-			out, err := runCodeScript(ctx, ops.CodeCaller, language, script, timeout, ops.EnvPrefix)
+			workDir := ""
+			if ops.Abs != nil {
+				if abs, absErr := ops.Abs("."); absErr == nil {
+					workDir = abs
+				}
+			}
+			out, err := runCodeScript(ctx, ops.CodeCaller, language, script, timeout, ops.EnvPrefix, workDir)
 			if err != nil {
 				return ToolError(err.Error()), nil
 			}
@@ -133,9 +144,13 @@ func probeRuntime(language, prefix string) (string, error) {
 	return path, nil
 }
 
+// maxRPCLineBytes fd3 JSON-RPC 单行上限：覆盖大文件写入与工具输出
+const maxRPCLineBytes = 8 << 20
+
 // runCodeScript executes a script with the generated tools module on fd3 and
-// returns the captured stdout (truncated).
-func runCodeScript(ctx context.Context, caller CodeCaller, language, script string, timeout int, prefix string) (string, error) {
+// returns the captured stdout (truncated). workDir is the session working
+// directory; empty falls back to the script's temporary directory.
+func runCodeScript(ctx context.Context, caller CodeCaller, language, script string, timeout int, prefix, workDir string) (string, error) {
 	runtime, err := probeRuntime(language, prefix)
 	if err != nil {
 		return "", err
@@ -191,6 +206,9 @@ func runCodeScript(ctx context.Context, caller CodeCaller, language, script stri
 	cmd := exec.Command(runtime, scriptPath)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Dir = dir
+	if workDir != "" {
+		cmd.Dir = workDir
+	}
 	// fd 3 in the child is the RPC channel.
 	cmd.ExtraFiles = []*os.File{childEnd}
 
@@ -209,6 +227,7 @@ func runCodeScript(ctx context.Context, caller CodeCaller, language, script stri
 	go func() {
 		defer close(rpcDone)
 		scanner := bufio.NewScanner(hostEnd)
+		scanner.Buffer(make([]byte, 64<<10), maxRPCLineBytes)
 		for scanner.Scan() {
 			if env := codeEnvName(prefix, "CODE_DEBUG"); env != "" && os.Getenv(env) != "" {
 				fmt.Fprintf(os.Stderr, "[code-rpc] recv: %s\n", scanner.Text())
@@ -389,10 +408,23 @@ _pending = {}
 _lock = threading.Lock()
 
 
+class _Result(dict):
+    def __getattr__(self, name):
+        try:
+            return self[name]
+        except KeyError:
+            raise AttributeError(name)
+
+
 def _reader():
     while True:
         line = _rpc.readline()
         if not line:
+            with _lock:
+                for entry in _pending.values():
+                    entry['error'] = 'agent host closed the RPC channel'
+                    entry['event'].set()
+                _pending.clear()
             break
         try:
             msg = json.loads(line.decode('utf-8'))
@@ -412,45 +444,47 @@ def _reader():
 threading.Thread(target=_reader, daemon=True).start()
 
 
-def _call(name, args=None):
+def _call(name, args=None, **kwargs):
+    if kwargs:
+        args = {**(args or {}), **kwargs}
     with _lock:
         _next_id[0] += 1
         mid = _next_id[0]
         entry = {'event': threading.Event(), 'result': None, 'error': None}
         _pending[mid] = entry
-    payload = json.dumps({'id': mid, 'method': 'call_tool',
-                          'params': {'name': name, 'args': args or {}}}) + '\n'
-    _rpc.write(payload.encode('utf-8'))
+        payload = json.dumps({'id': mid, 'method': 'call_tool',
+                              'params': {'name': name, 'args': args or {}}}) + '\n'
+        _rpc.write(payload.encode('utf-8'))
     entry['event'].wait()
     if entry['error']:
         raise RuntimeError(entry['error'])
-    return entry['result']
+    return _Result(entry['result'] or {})
 
 
-def read(args=None):
-    return _call('read', args)
+def read(args=None, **kwargs):
+    return _call('read', args, **kwargs)
 
 
-def write(args=None):
-    return _call('write', args)
+def write(args=None, **kwargs):
+    return _call('write', args, **kwargs)
 
 
-def edit(args=None):
-    return _call('edit', args)
+def edit(args=None, **kwargs):
+    return _call('edit', args, **kwargs)
 
 
-def bash(args=None):
-    return _call('bash', args)
+def bash(args=None, **kwargs):
+    return _call('bash', args, **kwargs)
 
 
-def grep(args=None):
-    return _call('grep', args)
+def grep(args=None, **kwargs):
+    return _call('grep', args, **kwargs)
 
 
-def find(args=None):
-    return _call('find', args)
+def find(args=None, **kwargs):
+    return _call('find', args, **kwargs)
 
 
-def ls(args=None):
-    return _call('ls', args)
+def ls(args=None, **kwargs):
+    return _call('ls', args, **kwargs)
 `
